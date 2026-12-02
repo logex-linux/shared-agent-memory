@@ -61,6 +61,19 @@ test('an explicitly selected writer exposes propose/commit without administrator
   const tools=(await c.listTools()).tools;assert.match(tools.find(t=>t.name==='memory_propose').description,/user_confirmation/);assert.match(tools.find(t=>t.name==='memory_propose').inputSchema.properties.record.properties.verification.properties.status.description,/separate verify permission/);
  }finally{await c.close();}
 });
+test('writer guidance includes a callable global example and bounded schema-error recovery',async()=>{
+ const {service:s,config,root}=await setup();s.close();const path=root+'/writer-guidance.json';await writeFile(path,JSON.stringify({...config,operations:['recall','propose','commit']}));
+ const c=new Client({name:'writer-guidance-test',version:'1'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:{SHARED_MEMORY_CONFIG:path},stderr:'pipe'}));
+ try{
+  const tools=(await c.listTools()).tools,propose=tools.find(t=>t.name==='memory_propose'),resolveProject=tools.find(t=>t.name==='memory_resolve_project');
+  const example=propose.description.match(/Minimal global write \(replace every example value with real data\):\s*```json\n([\s\S]+?)\n```/);assert.ok(example,'memory_propose must expose a copyable minimal global write');
+  const input=JSON.parse(example[1]);input.request_id=randomUUID();assert.equal(input.record.project_id,null);assert.equal(input.record.scope,'global');
+  const result=await c.callTool({name:'memory_propose',arguments:input});assert.ok(!result.isError,JSON.stringify(result));assert.ok(JSON.parse(result.content[0].text).proposal_id);
+  assert.match(propose.description,/record must be one JSON object, never XML or a string/);assert.match(propose.description,/second consecutive schema rejection[\s\S]*stop memory writes and report the exact error to the user/);
+  assert.match(resolveProject.description,/status=unregistered[\s\S]*scope=global[\s\S]*project_id=null/);assert.match(resolveProject.description,/never use a directory path as project_id/);
+  assert.match(c.getInstructions(),/status=unregistered[\s\S]*scope=global[\s\S]*project_id=null/);
+ }finally{await c.close();}
+});
 test('CLI distinguishes missing write permission from missing verification without persisting denied candidates',async()=>{
  const {service:s,config,project,root}=await setup();const input=root+'/input.json',path=root+'/client.json';
  const call=async(operations,verification)=>{await writeFile(path,JSON.stringify({...config,operations}));await writeFile(input,JSON.stringify({request_id:randomUUID(),record:record(project,{verification})}));const result=spawnSync(process.execPath,[resolve('dist/cli/main.js'),'propose','--config',path,'--input',input],{encoding:'utf8'});return {exit:result.status,value:JSON.parse(result.status===0?result.stdout:result.stderr.trim().split('\n').find(line=>line.startsWith('{')))};};
