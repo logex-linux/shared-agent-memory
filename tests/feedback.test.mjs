@@ -11,7 +11,7 @@ import { MemoryService } from '../dist/core/service.js';
 import { decayWeight } from '../dist/memory/feedback.js';
 import { QueryState } from '../dist/retrieval/state.js';
 import { setupFake, fake } from './adaptive-helpers.mjs';
-import { forget, publish, record } from './helpers.mjs';
+import { forget, mcpEnv, publish, record } from './helpers.mjs';
 
 const cli=promisify(execFile);
 const query={query:'SQLite rollback signing evidence',mode:'broad',view:'evidence',limit:2};
@@ -115,7 +115,7 @@ test('STDIO registers feedback only for an explicitly permitted configuration',a
       await writeFile(config,JSON.stringify({...s.config,operations:enabled?['recall','feedback']:['recall']}));
       const client=new Client({name:'isolated-feedback-test',version:'1'});
       await client.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],
-        env:{SHARED_MEMORY_CONFIG:config},stderr:'pipe'}));
+        env:mcpEnv(config),stderr:'pipe'}));
       try {
         const tools=(await client.listTools()).tools;
         assert.equal(tools.some(tool=>tool.name==='memory_feedback'),enabled);

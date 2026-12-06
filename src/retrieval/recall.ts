@@ -10,7 +10,7 @@ import { QueryState, authority } from './state.js';
 import { taskExclusions } from './task-override.js';
 import type { packEvidence } from './context-pack.js';
 import { extendedMetadata } from '../memory/versions.js';
-import { coversEffectiveTime, declaredFactState, decisionIntent, temporalPredicate } from '../memory/temporal.js';
+import { coversEffectiveTime, declaredFactState, decisionIntent, TEMPORAL_EXCEPTION, temporalPredicate } from '../memory/temporal.js';
 import { destination, graphBonus, graphEpoch, graphVersion, GraphReader, GRAPH_PAGE_WORK, GRAPH_SEEDS, readGraph, startGraph,
     type GraphPath, type GraphProgress } from './graph.js';
 type Context = {
@@ -52,8 +52,37 @@ const blob = (v: Float32Array) => Buffer.from(v.buffer, v.byteOffset, v.byteLeng
 const INCOMPLETE_INDEX = `(NOT EXISTS(SELECT 1 FROM memory_chunks c WHERE c.memory_id=s.memory_id)
     OR EXISTS(SELECT 1 FROM memory_chunks c WHERE c.memory_id=s.memory_id AND
       (c.revision!=s.revision OR c.profile_id!=s.profile_id OR c.id NOT IN (SELECT chunk_id FROM memory_vec))))`;
-type IndexSnapshot = { stamp: string; profile?: string; healthy?: boolean; chunks?: number };
+type IndexSnapshot = {
+    stamp: string;
+    profile?: string;
+    healthy?: boolean;
+    chunks?: number;
+    hasExpiry?: boolean;
+    hasTemporalException?: boolean;
+    activeTagCounts?: Map<string, number>;
+    eligibleTopicCounts?: Map<string, Map<string, number>>;
+};
+function measureDiagnosticsBytes(obj: any, diag: { response_bytes: number; estimated_tokens: number }) {
+    let bytes = 0;
+    for (let i = 0; i < 4; i++) {
+        bytes = Buffer.byteLength(JSON.stringify(obj));
+        const tokens = estimateTokens(bytes);
+        if (bytes === diag.response_bytes && tokens === diag.estimated_tokens) return bytes;
+        diag.response_bytes = bytes;
+        diag.estimated_tokens = tokens;
+    }
+    return bytes;
+}
 const indexSnapshots = new WeakMap<DatabaseSync, IndexSnapshot>();
+const chunkTermCaches = new WeakMap<DatabaseSync, { stamp: string; cache: Map<string, Set<string>> }>();
+function getChunkTermCache(db: DatabaseSync, stamp: string) {
+    let entry = chunkTermCaches.get(db);
+    if (!entry || entry.stamp !== stamp) {
+        entry = { stamp, cache: new Map() };
+        chunkTermCaches.set(db, entry);
+    }
+    return entry.cache;
+}
 function indexSnapshot(main:DatabaseSync,db:DatabaseSync,generation:number) {
     // Read after pinning the main WAL snapshot. data_version tracks other
     // connections, while total_changes covers repairs on this connection.
@@ -84,8 +113,23 @@ function validateIndex(db:DatabaseSync, snapshot:IndexSnapshot, profile:string, 
 const salienceScaffolding=new Set(terms('用户 已 废弃 改用 决定 配置 入口 最近 排错 记录 相关 当前 已有 既有'));
 export const estimateTokens = (bytes: number) => Math.ceil(bytes / 3);
 export function readScopePredicate(input: Pick<RecallInput,'project_id'|'include_global'|'exclude_ids'>,config:Config,taskIds?:string[]) {
-    const params: SQLInputValue[] = [Number(!input.project_id && config.all_projects), JSON.stringify(input.project_id ? [input.project_id] : config.allowed_projects), Number(input.include_global ?? (!input.project_id && config.allow_global))];
-    let sql = "s.status='active' AND ((s.scope='project' AND s.project_id IN (SELECT p.id FROM projects p WHERE ?=1 OR p.id IN (SELECT value FROM json_each(?)))) OR (?=1 AND s.scope='global'))";
+    const includeGlobal = Boolean(input.include_global ?? (!input.project_id && config.allow_global));
+    const params: SQLInputValue[] = [];
+    let sql: string;
+    if (input.project_id) {
+        const projectSql = "s.scope='project' AND s.project_id IN (SELECT p.id FROM projects p WHERE p.id=?)";
+        params.push(input.project_id);
+        sql = includeGlobal ? `s.status='active' AND ((${projectSql}) OR s.scope='global')` : `s.status='active' AND ${projectSql}`;
+    } else if (config.all_projects) {
+        const projectSql = "s.scope='project' AND s.project_id IN (SELECT p.id FROM projects p)";
+        sql = includeGlobal ? `s.status='active' AND ((${projectSql}) OR s.scope='global')` : `s.status='active' AND ${projectSql}`;
+    } else if (config.allowed_projects.length === 0) {
+        sql = includeGlobal ? "s.status='active' AND s.scope='global'" : "s.status='active' AND 0";
+    } else {
+        const projectSql = "s.scope='project' AND s.project_id IN (SELECT p.id FROM projects p WHERE p.id IN (SELECT value FROM json_each(?)))";
+        params.push(JSON.stringify(config.allowed_projects));
+        sql = includeGlobal ? `s.status='active' AND ((${projectSql}) OR s.scope='global')` : `s.status='active' AND ${projectSql}`;
+    }
     if(input.exclude_ids?.length) {
         sql+=' AND s.memory_id NOT IN (SELECT value FROM json_each(?))';
         params.push(JSON.stringify(input.exclude_ids));
@@ -96,20 +140,29 @@ export function readScopePredicate(input: Pick<RecallInput,'project_id'|'include
     }
     return {sql,params};
 }
-export function eligibility(db:DatabaseSync,input: RecallInput, config: Config, effectiveAt:string,taskIds?:string[],readAt=new Date().toISOString()) {
+export function eligibility(db:DatabaseSync,input: RecallInput, config: Config, effectiveAt:string,taskIds?:string[],readAt=new Date().toISOString(),snapshot?:IndexSnapshot) {
     let {sql,params}=readScopePredicate(input,config,taskIds);
     if (input.versions) return {sql,params};
     for(const key of ['subject_id','context_key'] as const)if(input[key]!==undefined) {
         sql+=` AND s.${key}=?`;
         params.push(input[key]);
     }
-    sql += ' AND (s.expires_at IS NULL OR julianday(s.expires_at)>julianday(?))';
-    params.push(readAt);
-    for (const [column, key] of [['branch', 'branch'], ['commit_ref', 'commit'], ['environment', 'environment']] as const) {
-        sql += ` AND (s.${column} IS NULL OR ? IS NULL OR s.${column}=?)`;
-        params.push(input.context[key] ?? null, input.context[key] ?? null);
+    if (snapshot) {
+        snapshot.hasExpiry ??= Boolean(db.prepare('SELECT 1 FROM memory_search WHERE expires_at IS NOT NULL LIMIT 1').get());
+        snapshot.hasTemporalException ??= Boolean(db.prepare(`SELECT 1 FROM memory_search WHERE ${TEMPORAL_EXCEPTION} LIMIT 1`).get());
     }
-    const temporal=temporalPredicate(db,input,effectiveAt);
+    if (!snapshot || snapshot.hasExpiry) {
+        sql += ' AND (s.expires_at IS NULL OR julianday(s.expires_at)>julianday(?))';
+        params.push(readAt);
+    }
+    for (const [column, key] of [['branch', 'branch'], ['commit_ref', 'commit'], ['environment', 'environment']] as const) {
+        const value = input.context[key];
+        if (value !== undefined && value !== null) {
+            sql += ` AND (s.${column} IS NULL OR s.${column}=?)`;
+            params.push(value);
+        }
+    }
+    const temporal=temporalPredicate(db,input,effectiveAt,snapshot?.hasTemporalException);
     for(const clause of temporal.clauses)sql += ' AND '+clause;
     return { sql, params:[...params,...temporal.params] };
 }
@@ -210,7 +263,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                 d.content_estimated_tokens=estimateTokens(Buffer.byteLength(JSON.stringify(preResult)));
                 if(debug){
                     preResult.diagnostics=d;
-                    for(let i=0;i<4;i++){d.response_bytes=Buffer.byteLength(JSON.stringify(preResult));d.estimated_tokens=estimateTokens(d.response_bytes);}
+                    measureDiagnosticsBytes(preResult,d);
                 }
                 if(Buffer.byteLength(JSON.stringify(preResult))>preOptions.max_bytes)throw new MemoryError('PAGE_BUDGET_TOO_SMALL');
                 const packed=ctx.packPage?.(db,config,request,preResult,{...preOptions,effectiveAt,readAt:new Date().toISOString(),taskIds:preOverlay?.ids});
@@ -224,7 +277,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                     profileTrace.add('total',performance.now()-start);
                     Object.assign(d,{stages_ms:profileTrace.times,state_lock:{wait_ms:0,held_ms:0,transactions:0},memory:process.memoryUsage()});
                     if(Buffer.byteLength(JSON.stringify(preResult))>preOptions.max_bytes){delete (d as any).stages_ms;delete (d as any).state_lock;delete (d as any).memory;}
-                    for(let i=0;i<4;i++){d.response_bytes=Buffer.byteLength(JSON.stringify(preResult));d.estimated_tokens=estimateTokens(d.response_bytes);}
+                    measureDiagnosticsBytes(preResult,d);
                 }
                 traceResponse=preResult;
                 return packed??preResult;
@@ -297,8 +350,8 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
         const overlay=input.task_id?taskExclusions(ctx.db,config,gen,input.task_id):undefined;
         if(request.cursor && overlay?.binding!==progress.task_binding)throw new MemoryError('CURSOR_TASK_CHANGED');
         const readAt=new Date().toISOString();
-        const eligible = eligibility(db,input,config,effectiveAt,overlay?.ids,readAt);
         const snapshot=expansion?undefined:indexSnapshot(ctx.db,db,gen);
+        const eligible = eligibility(db,input,config,effectiveAt,overlay?.ids,readAt,snapshot);
         if(!expansion && !request.cursor) {
             ctx.checkpoint?.('recall:read_snapshot');
             if(authority(config,db)!==auth)throw new MemoryError('CURSOR_SCOPE_CHANGED');
@@ -361,26 +414,76 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
         let work = 0, lowGain = false;
         // Local exclusion already covers this request; persist each channel once.
         const seen = (ch: keyof typeof local, id: string) => { local[ch].add(id); };
-        const exclusion = (ch: keyof typeof local) => (request.cursor ? `s.memory_id NOT IN (SELECT id FROM retrieval_state.seen WHERE q=? AND channel='${ch}') AND ` : '') + 's.memory_id NOT IN (SELECT value FROM json_each(?))';
-        const excluded = (ch: keyof typeof local) => [...(request.cursor ? [q] : []), JSON.stringify([...local[ch]])];
-        const analysisMetadata=new Map<string,any>(),topicCounts=new Map<string,number>();
-        const candidate = (id: string) => {
-            if (!candidates.has(id)) {
-                const old = state!.db.prepare('SELECT data FROM candidates WHERE q=? AND id=?').get(q, id) as any;
-                if (old)
-                    candidates.set(id, parse(old.data));
-                else {
-                    const r = db.prepare("SELECT s.project_id,s.branch,s.commit_ref,s.environment,json_extract(s.metadata,'$.kind') kind,json_extract(s.metadata,'$.title') title,json_extract(s.metadata,'$.verification.basis') basis,json_extract(s.metadata,'$.verification.status') status,json_extract(s.metadata,'$.decision_state') decision_state,json_extract(s.metadata,'$.tags') tags,json_extract(s.metadata,'$.sources[0].checked_at') date,json_extract(s.metadata,'$.sources[0].uri') source FROM memory_search s WHERE s.memory_id=?").get(id) as any;
-                    analysisMetadata.set(id,r);
-                    const tags: string[] = parse(r.tags ?? '[]');
-                    const topic=tags.at(-1);
-                    candidates.set(id, { id, head: 0, rrf: 0, exact: 0, coverage: 0, reasons: [], hits: [], project: r.project_id ?? 'global', topic: hash(tags.at(-1) ?? r.kind), period: (r.date ?? 'unknown').slice(0, 7), source: hash((r.source ?? '').replace(/\/[^/]*$/, '')), family: tags.length ? hash(tags[0]) : '', matchedTags: tags.filter(t => t.length >= 2 && input.query!.toLowerCase().includes(t.toLowerCase())), tagMatch: false, kind: r.kind, requiresCheck: Boolean(r.branch && !input.context.branch || r.commit_ref && !input.context.commit || r.environment && !input.context.environment), base: 0, admitted: false });
-                    const sourceParts=String(r.source??'').toLowerCase().split(/[/.]/);
-                    const sourceLabel=topic&&sourceParts.includes(topic.toLowerCase());
-                    if(resolved==='focused'&&sourceLabel&&!topicCounts.has(topic))topicCounts.set(topic,Number((db.prepare(`SELECT count(*) n FROM (SELECT 1 FROM memory_search s WHERE ${eligible.sql} AND EXISTS(SELECT 1 FROM json_each(json_extract(s.metadata,'$.tags')) WHERE value=?) LIMIT 3)`).get(...eligible.params,topic) as any).n));
-                    candidates.get(id)!.specificTopic=!(sourceLabel&&(topicCounts.get(topic)??0)>=3);
+        const exclusion = (ch: keyof typeof local) => {
+            const parts: string[] = [];
+            if (request.cursor) parts.push(`s.memory_id NOT IN (SELECT id FROM retrieval_state.seen WHERE q=? AND channel='${ch}')`);
+            if (local[ch].size > 0) parts.push('s.memory_id NOT IN (SELECT value FROM json_each(?))');
+            return parts.length ? parts.join(' AND ') : '1=1';
+        };
+        const excluded = (ch: keyof typeof local) => [
+            ...(request.cursor ? [q] : []),
+            ...(local[ch].size > 0 ? [JSON.stringify([...local[ch]])] : []),
+        ];
+        const analysisMetadata=new Map<string,any>(),topicCounts=new Map<string,number>(),dirty=new Set<string>();
+        let eligibleTopicKey: string | undefined;
+        const hydrateCandidates = (ids: string[]) => {
+            const missing = [...new Set(ids)].filter(id => !candidates.has(id));
+            if (!missing.length) return;
+            if (request.cursor) {
+                for (const old of state!.db.prepare('SELECT id,data FROM candidates WHERE q=? AND id IN (SELECT value FROM json_each(?))').all(q, JSON.stringify(missing)) as any[]) {
+                    candidates.set(old.id, parse(old.data));
+                    dirty.add(old.id);
                 }
             }
+            const uncached = missing.filter(id => !candidates.has(id));
+            if (!uncached.length) return;
+            const rows = db.prepare("SELECT s.memory_id,s.project_id,s.branch,s.commit_ref,s.environment,json_extract(s.metadata,'$.kind') kind,json_extract(s.metadata,'$.title') title,json_extract(s.metadata,'$.verification.basis') basis,json_extract(s.metadata,'$.verification.status') status,json_extract(s.metadata,'$.decision_state') decision_state,json_extract(s.metadata,'$.tags') tags,json_extract(s.metadata,'$.sources[0].checked_at') date,json_extract(s.metadata,'$.sources[0].uri') source FROM memory_search s WHERE s.memory_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(uncached)) as any[];
+            for (const r of rows) {
+                const id = String(r.memory_id);
+                analysisMetadata.set(id, r);
+                dirty.add(id);
+                const tags: string[] = parse(r.tags ?? '[]');
+                const topic = tags.at(-1);
+                candidates.set(id, { id, head: 0, rrf: 0, exact: 0, coverage: 0, reasons: [], hits: [], project: r.project_id ?? 'global', topic: hash(tags.at(-1) ?? r.kind), period: (r.date ?? 'unknown').slice(0, 7), source: hash((r.source ?? '').replace(/\/[^/]*$/, '')), family: tags.length ? hash(tags[0]) : '', matchedTags: tags.filter(t => t.length >= 2 && input.query!.toLowerCase().includes(t.toLowerCase())), tagMatch: false, kind: r.kind, requiresCheck: Boolean(r.branch && !input.context.branch || r.commit_ref && !input.context.commit || r.environment && !input.context.environment), base: 0, admitted: false });
+                const sourceParts = String(r.source ?? '').toLowerCase().split(/[/.]/);
+                const sourceLabel = topic && sourceParts.includes(topic.toLowerCase());
+                if (resolved === 'focused' && sourceLabel && !topicCounts.has(topic)) {
+                    if (snapshot && !snapshot.activeTagCounts) {
+                        const map = new Map<string, number>();
+                        for (const tr of db.prepare("SELECT j.value AS tag, count(DISTINCT s.memory_id) AS n FROM memory_search s, json_each(json_extract(s.metadata,'$.tags')) j WHERE s.status='active' GROUP BY j.value").all() as any[])
+                            map.set(String(tr.tag), Number(tr.n));
+                        snapshot.activeTagCounts = map;
+                    }
+                    const globalTagCount = snapshot?.activeTagCounts?.get(topic);
+                    if (globalTagCount !== undefined && globalTagCount < 3) {
+                        topicCounts.set(topic, globalTagCount);
+                    } else {
+                        let eCache: Map<string, number> | undefined;
+                        if (snapshot) {
+                            eligibleTopicKey ??= hash([eligible.sql, eligible.params]);
+                            snapshot.eligibleTopicCounts ??= new Map();
+                            eCache = snapshot.eligibleTopicCounts.get(eligibleTopicKey);
+                            if (!eCache) {
+                                if (snapshot.eligibleTopicCounts.size >= 16) snapshot.eligibleTopicCounts.clear();
+                                eCache = new Map();
+                                snapshot.eligibleTopicCounts.set(eligibleTopicKey, eCache);
+                            }
+                        }
+                        const cachedCount = eCache?.get(topic);
+                        if (cachedCount !== undefined) {
+                            topicCounts.set(topic, cachedCount);
+                        } else {
+                            const count = Number((db.prepare(`SELECT count(*) n FROM (SELECT 1 FROM memory_search s WHERE ${eligible.sql} AND EXISTS(SELECT 1 FROM json_each(json_extract(s.metadata,'$.tags')) WHERE value=?) LIMIT 3)`).get(...eligible.params, topic) as any).n);
+                            eCache?.set(topic, count);
+                            topicCounts.set(topic, count);
+                        }
+                    }
+                }
+                candidates.get(id)!.specificTopic = !(sourceLabel && (topicCounts.get(topic) ?? 0) >= 3);
+            }
+        };
+        const candidate = (id: string) => {
+            if (!candidates.has(id)) hydrateCandidates([id]);
             return candidates.get(id)!;
         };
         const hit = (c: Candidate, id: number, p: number) => { const hits = new Map(c.hits); hits.set(id, Math.max(hits.get(id) ?? -Infinity, p)); c.hits = [...hits].sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, 2); };
@@ -388,20 +491,43 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
             c.reasons.push(r); };
         const chunkCache=new Map<number,any>();
         const readChunks=(id:string,ids:number[])=>{
-            const missing=ids.filter(id=>!chunkCache.has(id));let read=0;
+            const missing=ids.filter(cid=>!chunkCache.has(cid));let read=0;
             if(missing.length){
-                const rows=db.prepare('SELECT id,start,end,text FROM memory_chunks WHERE memory_id=? AND revision=(SELECT revision FROM memory_search WHERE memory_id=?) AND id IN (SELECT value FROM json_each(?)) ORDER BY start').all(id,id,JSON.stringify(missing)) as any[];
+                const rows=db.prepare('SELECT id,memory_id,start,end,text FROM memory_chunks WHERE memory_id=? AND revision=(SELECT revision FROM memory_search WHERE memory_id=?) AND id IN (SELECT value FROM json_each(?)) ORDER BY start').all(id,id,JSON.stringify(missing)) as any[];
                 read=rows.length;for(const row of rows)chunkCache.set(row.id,row);
             }
-            return {rows:ids.map(id=>chunkCache.get(id)).filter(Boolean).sort((a,b)=>a.start-b.start),read};
+            return {rows:ids.map(cid=>chunkCache.get(cid)).filter(row=>row&&(row.memory_id===undefined||row.memory_id===id)).sort((a,b)=>a.start-b.start),read};
+        };
+        const prefetchChunks = (targetCandidates: Iterable<Candidate>) => {
+            if (resolved !== 'focused') return;
+            const missingSet = new Set<number>();
+            for (const c of targetCandidates) {
+                const signature = JSON.stringify(c.hits.map(h => h[0]));
+                if (c.answer?.checked === signature) continue;
+                for (const [cid] of c.hits) if (!chunkCache.has(cid)) missingSet.add(cid);
+            }
+            if (!missingSet.size) return;
+            const rankingStarted = performance.now();
+            const previousStage = profileTrace?.current;
+            if (profileTrace) profileTrace.current = 'ranking';
+            const rows = db.prepare('SELECT c.id,c.memory_id,c.start,c.end,c.text FROM memory_chunks c JOIN memory_search s ON s.memory_id=c.memory_id AND c.revision=s.revision WHERE c.id IN (SELECT value FROM json_each(?)) ORDER BY c.start').all(JSON.stringify([...missingSet])) as any[];
+            d.ranking_chunk_rows_read += rows.length;
+            for (const row of rows) chunkCache.set(row.id, row);
+            if (profileTrace) { profileTrace.current = previousStage!; profileTrace.add('ranking', performance.now() - rankingStarted); }
         };
         const queryTerms=input.query?focusTerms(input.query):[], termWeights=new Map<string,number>(),references=resolved==='focused'?referenceEvidence(input.query??''):undefined,
             supportReq:SupportRequirement|undefined=resolved==='focused'&&input.query?supportRequirements(input.query):undefined;
+        const queryDecisionIntent = decisionIntent(input);
         const queryIdentifiers=identifiers(input.query??'').filter(id=>input.exact_only||!/^20\d{2}$/.test(id)||queryTerms.length===1);
+        const termCache = resolved === 'focused' && snapshot ? getChunkTermCache(ctx.db, snapshot.stamp) : undefined;
+        let salientTerms: string[] = [], topSalientTerms: string[] = [];
         if(resolved==='focused'&&input.query) {
             const total=snapshot!.chunks??=Number(db.prepare('SELECT count(*) n FROM memory_chunks').get()!.n);
             for(const r of db.prepare('SELECT term,doc FROM temp.recall_vocab WHERE term IN (SELECT value FROM json_each(?))').all(JSON.stringify(queryTerms)) as any[])
                 termWeights.set(r.term,Math.log(1+total/(1+r.doc)));
+            salientTerms=queryTerms.filter(t=>t.length>=2&&!salienceScaffolding.has(t)&&termWeights.has(t)).sort((a,b)=>termWeights.get(b)!-termWeights.get(a)!);
+            const salientWeight=salientTerms.length?termWeights.get(salientTerms[0])!:Infinity;
+            topSalientTerms=salientTerms.filter(t=>termWeights.get(t)!>=salientWeight*.85);
         }
         const analyze = (c: Candidate) => {
             if (resolved!=='focused') return;
@@ -412,15 +538,23 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
             const meta=analysisMetadata.get(c.id)??db.prepare("SELECT json_extract(metadata,'$.title') title,json_extract(metadata,'$.verification.basis') basis,json_extract(metadata,'$.verification.status') status,json_extract(metadata,'$.decision_state') decision_state FROM memory_search WHERE memory_id=?").get(c.id) as any;
             const loaded=readChunks(c.id,c.hits.map(h=>h[0])),chunks=loaded.rows;
             d.ranking_chunk_rows_read+=loaded.read;
-            const text=[meta.title,...chunks.map(r=>r.text)].join('\n'), words=new Set(terms(text)), qt=queryTerms;
+            const chunkBody=chunks.map(r=>r.text).join('\n'),text=chunkBody?meta.title+'\n'+chunkBody:String(meta.title);
+            const hitIds = c.hits.length > 1 ? [...c.hits.map(h => h[0])].sort((a, b) => a - b).join(',') : String(c.hits[0]?.[0] ?? '');
+            const termKey=`${c.id}:${hitIds}`;
+            let words=termCache?.get(termKey);
+            if(words){
+                termCache!.delete(termKey);
+                termCache!.set(termKey,words);
+            } else {
+                words=new Set(terms(text));
+                if(termCache){if(termCache.size>=1024)termCache.delete(termCache.keys().next().value!);termCache.set(termKey,words);}
+            }
+            const qt=queryTerms;
             const denominator=qt.reduce((n,t)=>n+(termWeights.get(t)??Math.log(2+Number((progress.vectorRank??0)+32))),0);
             const coverage=denominator?qt.filter(t=>words.has(t)).reduce((n,t)=>n+(termWeights.get(t)??1),0)/denominator:0;
-            const state=declaredFactState(meta.decision_state??undefined)??factState(chunks.map(r=>r.text).join('\n'),meta.basis,meta.status==='disputed');
-            const intent=decisionIntent(input);
-            const alignment=intent==='unknown'?0:state===intent?1:state==='unknown'?0:state==='disputed'?-.35:-1;
-            const salient=queryTerms.filter(t=>t.length>=2&&!salienceScaffolding.has(t)&&termWeights.has(t)).sort((a,b)=>termWeights.get(b)!-termWeights.get(a)!);
-            const salientWeight=salient.length?termWeights.get(salient[0])!:Infinity;
-            const salientMatches=salient.filter(t=>termWeights.get(t)!>=salientWeight*.85&&words.has(t)).length;
+            const state=declaredFactState(meta.decision_state??undefined)??factState(chunkBody,meta.basis,meta.status==='disputed');
+            const alignment=queryDecisionIntent==='unknown'?0:state===queryDecisionIntent?1:state==='unknown'?0:state==='disputed'?-.35:-1;
+            const salientMatches=topSalientTerms.filter(t=>words.has(t)).length;
             const refs=references!(text,words);
             // Preserve semantic paraphrases and accessible cross-project context. A partial
             // generic filename alone cannot support the rest of a specific reference query.
@@ -430,18 +564,35 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                 || !c.specificTopic&&refs.subjectCount>=3&&refs.subjectCoverage<.3&&salientMatches===0);
             const support=supportReq?supportAssessment(supportReq,text,words,{exact:c.exact,coverage,cosine:c.cosine??0,
                 threshold:config.evidence_threshold,referenceBackground,subjectCoverage:refs.subjectCoverage}):undefined;
-            c.answer={state,coverage,alignment,checked:signature,salient:salientMatches>0,subjectMatches:salient.filter(t=>words.has(t)).length,referenceBackground,support};
+            c.answer={state,coverage,alignment,checked:signature,salient:salientMatches>0,subjectMatches:salientTerms.filter(t=>words.has(t)).length,referenceBackground,support};
             if(profileTrace){profileTrace.current=previousStage!;profileTrace.add('ranking',performance.now()-rankingStarted);}
         };
         const persisted=new Map<string,string>();
-        const persist = () => { for (const c of candidates.values()) {
-            analyze(c);
-            assess(c, config, resolved === 'broad', progress);
-            if(c.graphPath&&c.admitted&&!c.answer?.referenceBackground)c.base+=graphBonus(c.graphPath);
-            const data=JSON.stringify(c);if(persisted.get(c.id)===data)continue;
-            state!.db.prepare(`INSERT INTO candidates(q,id,data,base,admitted,project,topic,period,source) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(q,id) DO UPDATE SET data=excluded.data,base=excluded.base,admitted=excluded.admitted`).run(q, c.id, data, c.base, Number(c.admitted), c.project, c.topic, c.period, c.source);
-            persisted.set(c.id,data);
-        } };
+        let lastPersistBroad = resolved === 'broad';
+        const persist = () => {
+            const broadNow = resolved === 'broad';
+            const targets: Candidate[] = [];
+            if (broadNow !== lastPersistBroad) {
+                lastPersistBroad = broadNow;
+                for (const c of candidates.values()) targets.push(c);
+            } else {
+                for (const id of dirty) {
+                    const c = candidates.get(id);
+                    if (c) targets.push(c);
+                }
+            }
+            dirty.clear();
+            if (!targets.length) return;
+            prefetchChunks(targets);
+            for (const c of targets) {
+                analyze(c);
+                assess(c, config, broadNow, progress);
+                if(c.graphPath&&c.admitted&&!c.answer?.referenceBackground)c.base+=graphBonus(c.graphPath);
+                const data=JSON.stringify(c);if(persisted.get(c.id)===data)continue;
+                state!.db.prepare(`INSERT INTO candidates(q,id,data,base,admitted,project,topic,period,source) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(q,id) DO UPDATE SET data=excluded.data,base=excluded.base,admitted=excluded.admitted`).run(q, c.id, data, c.base, Number(c.admitted), c.project, c.topic, c.period, c.source);
+                persisted.set(c.id,data);
+            }
+        };
         const graphTerms=graphState?terms(input.query!):[];
         const graphReferences=graphState?referenceEvidence(input.query!):undefined;
         const considerGraph=(path:GraphPath)=>{
@@ -477,6 +628,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
             }
             reason(c,'graph');
             candidates.set(ref.memory_id,c);
+            dirty.add(ref.memory_id);
             graphAccepted++;
         };
         if (state && !savedPage) {
@@ -491,9 +643,11 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                         d.vector_rows_returned += rows.length;
                         work += rows.length;
                         const owners = new Map((db.prepare('SELECT id,memory_id FROM memory_chunks WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(rows.map(r => r.chunk_id))) as any[]).map(r => [r.id, r.memory_id]));
+                        hydrateCandidates([...owners.values()]);
                         const batch = new Set<string>();
                         for (const r of rows) {
                             const id = owners.get(r.chunk_id)!;
+                            dirty.add(id);
                             if (!batch.has(id)) {
                                 batch.add(id);
                                 const c = candidate(id);
@@ -525,8 +679,10 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                     else {
                         const n = Math.min(k, config.page_candidate_budget - work), rows = db.prepare(`SELECT chunk_id,memory_id,terms,bm25(chunk_fts) rank FROM chunk_fts WHERE chunk_fts MATCH ? AND chunk_id IN (SELECT c.id FROM memory_chunks c JOIN memory_search s ON s.memory_id=c.memory_id WHERE ${eligible.sql} AND c.revision=s.revision AND c.profile_id=s.profile_id AND ${exclusion('fts')}) ORDER BY rank,chunk_id LIMIT ?`).all(fq, ...eligible.params, ...excluded('fts'), n) as any[];
                         work += rows.length;
+                        hydrateCandidates(rows.map(r => r.memory_id));
                         const qt = terms(input.query!), batch = new Set<string>();
                         for (const r of rows) {
+                            dirty.add(r.memory_id);
                             const c = candidate(r.memory_id), words = new Set(r.terms.split(' ')), coverage = qt.length ? qt.filter(t => words.has(t)).length / qt.length : 0;
                             c.coverage = Math.max(c.coverage, coverage);
                             if (!batch.has(r.memory_id)) {
@@ -548,7 +704,9 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                 if (!progress.idDone && work < config.page_candidate_budget) {
                     const n = Math.min(k, config.page_candidate_budget - work), rows = db.prepare(`WITH matches AS MATERIALIZED (SELECT i.* FROM chunk_identifiers i JOIN memory_chunks c ON c.id=i.chunk_id JOIN memory_search s ON s.memory_id=i.memory_id WHERE i.identifier IN (SELECT value FROM json_each(?)) AND ${eligible.sql} AND c.revision=s.revision AND c.profile_id=s.profile_id AND ${exclusion('identifier')}), per_identifier AS (SELECT memory_id,identifier,max(weight) weight FROM matches GROUP BY memory_id,identifier),totals AS (SELECT memory_id,sum(weight) exact FROM per_identifier GROUP BY memory_id) SELECT t.*,(SELECT chunk_id FROM matches h WHERE h.memory_id=t.memory_id ORDER BY weight DESC,chunk_id LIMIT 1) chunk_id FROM totals t ORDER BY exact DESC,memory_id LIMIT ?`).all(JSON.stringify(resolved==='broad'?identifiers(input.query!):queryIdentifiers), ...eligible.params, ...excluded('identifier'), n) as any[];
                     work += rows.length;
+                    hydrateCandidates(rows.map(r => r.memory_id));
                     for (const r of rows) {
+                        dirty.add(r.memory_id);
                         const c = candidate(r.memory_id);
                         c.exact = r.exact;
                         reason(c, 'identifier');
@@ -568,6 +726,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                     const smallest = Math.min(...counts.values());
                     progress.hints = [...counts].filter(([, n]) => n <= smallest * 3).map(([t]) => t);
                     progress.hasIdentifiers=initial.some(c=>c.exact>0);
+                    prefetchChunks(initial);
                     for(const c of initial)analyze(c);
                     progress.identifierTopics=[...new Set(initial.filter(c=>c.exact>0&&(!c.answer||['unknown','implemented'].includes(c.answer.state))).map(c=>c.topic))];
                     progress.peak = Math.max(0, ...initial.map(c => c.cosine ?? 0));
@@ -664,16 +823,38 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                 for (const c of sorted)
                     for (const f of ['project', 'topic', 'period', 'source'] as const)
                         counts.set(f + ':' + c[f], (counts.get(f + ':' + c[f]) ?? 0) + 1);
-                while (pool.length) {
-                    pool.sort((a, b) => {
-                        const value = (c: Candidate) => c.base * (1 + .18 * (['project', 'topic', 'period', 'source'] as const).reduce((n, f) => n + 1 / (1 + (counts.get(f + ':' + c[f]) ?? 0)), 0) / 4);
-                        return Number(a.requiresCheck) - Number(b.requiresCheck) || value(b) - value(a) || a.id.localeCompare(b.id);
-                    });
-                    const c = pool.shift()!;
-                    sorted.push(c);
-                    for (const f of ['project', 'topic', 'period', 'source'] as const)
-                        counts.set(f + ':' + c[f], (counts.get(f + ':' + c[f]) ?? 0) + 1);
+                const pickLimit = Math.max(0, Math.min(config.page_item_limit, request.limit ?? input.limit ?? config.page_item_limit) - sorted.length);
+                const entries = pool.map(c => ({
+                    c,
+                    pk: 'project:' + c.project,
+                    tk: 'topic:' + c.topic,
+                    dk: 'period:' + c.period,
+                    sk: 'source:' + c.source,
+                }));
+                for (let picked = 0; picked < pickLimit && entries.length > 0; picked++) {
+                    let bestIdx = 0;
+                    let best = entries[0];
+                    let bestScore = best.c.base * (1 + .18 * (1 / (1 + (counts.get(best.pk) ?? 0)) + 1 / (1 + (counts.get(best.tk) ?? 0)) + 1 / (1 + (counts.get(best.dk) ?? 0)) + 1 / (1 + (counts.get(best.sk) ?? 0))) / 4);
+                    for (let i = 1; i < entries.length; i++) {
+                        const cur = entries[i];
+                        const reqDiff = Number(cur.c.requiresCheck) - Number(best.c.requiresCheck);
+                        if (reqDiff > 0) continue;
+                        const curScore = cur.c.base * (1 + .18 * (1 / (1 + (counts.get(cur.pk) ?? 0)) + 1 / (1 + (counts.get(cur.tk) ?? 0)) + 1 / (1 + (counts.get(cur.dk) ?? 0)) + 1 / (1 + (counts.get(cur.sk) ?? 0))) / 4);
+                        if (reqDiff < 0 || curScore > bestScore || (curScore === bestScore && cur.c.id.localeCompare(best.c.id) < 0)) {
+                            bestIdx = i;
+                            best = cur;
+                            bestScore = curScore;
+                        }
+                    }
+                    const last = entries.pop()!;
+                    if (bestIdx < entries.length) entries[bestIdx] = last;
+                    sorted.push(best.c);
+                    counts.set(best.pk, (counts.get(best.pk) ?? 0) + 1);
+                    counts.set(best.tk, (counts.get(best.tk) ?? 0) + 1);
+                    counts.set(best.dk, (counts.get(best.dk) ?? 0) + 1);
+                    counts.set(best.sk, (counts.get(best.sk) ?? 0) + 1);
                 }
+                for (const rem of entries) sorted.push(rem.c);
                 pool = sorted;
             }
             else if (anchors.length)
@@ -778,8 +959,45 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
         const materializeStarted=performance.now();if(profileTrace)profileTrace.current='materialization';
         const fitted: string[] = [], candidateMap = new Map(pool.map(c => [c.id, c])), itemTagsMap = new Map<string, string[]>(), itemSubjectCoverage = new Map<string, number>(), itemAnswerState = new Map<string, FactState>();
         let blocked = false;
-        const fits = (reserve = 256) => {const bytes=Buffer.byteLength(JSON.stringify(result))+reserve;return bytes<=options.max_bytes-(debug?Math.min(2048,Math.floor(options.max_bytes/2)):0)&&estimateTokens(bytes)<=options.token_budget;};
-        for (const key of selected.slice(0, Math.min(options.limit, config.page_item_limit))) {
+        const pageKeys = selected.slice(0, Math.min(options.limit, config.page_item_limit));
+        const byteLimit = options.max_bytes - (debug ? Math.min(2048, Math.floor(options.max_bytes / 2)) : 0);
+        const exactBytes = () => Buffer.byteLength(JSON.stringify(result));
+        let estResultBytes = exactBytes();
+        let lastWarningsLen = result.warnings.length;
+        const fits = (reserve = 256, fastItem?: unknown) => {
+            if (fastItem !== undefined && result.warnings.length === lastWarningsLen) {
+                const nextEst = estResultBytes + Buffer.byteLength(JSON.stringify(fastItem)) + (result.items.length > 1 ? 1 : 0);
+                if (nextEst + reserve + 128 <= byteLimit && estimateTokens(nextEst + reserve + 128) <= options.token_budget) {
+                    estResultBytes = nextEst;
+                    return true;
+                }
+            }
+            const bytes = exactBytes() + reserve;
+            estResultBytes = bytes - reserve;
+            lastWarningsLen = result.warnings.length;
+            return bytes <= byteLimit && estimateTokens(bytes) <= options.token_budget;
+        };
+        if (!expansion) {
+            const missingIds: number[] = [];
+            const seenMissing = new Set<number>();
+            const chunkLimit = options.view === 'evidence' ? 1 : 2;
+            for (const key of pageKeys) {
+                const c = candidateMap.get(key);
+                if (!c) continue;
+                for (const [cid] of c.hits.slice(0, chunkLimit)) {
+                    if (!chunkCache.has(cid) && !seenMissing.has(cid)) {
+                        seenMissing.add(cid);
+                        missingIds.push(cid);
+                    }
+                }
+            }
+            if (missingIds.length) {
+                const rows = db.prepare('SELECT c.id,c.memory_id,c.start,c.end,c.text FROM memory_chunks c JOIN memory_search s ON s.memory_id=c.memory_id AND c.revision=s.revision WHERE c.id IN (SELECT value FROM json_each(?)) ORDER BY c.start').all(JSON.stringify(missingIds)) as any[];
+                d.chunk_text_rows_read += rows.length;
+                for (const row of rows) chunkCache.set(row.id, row);
+            }
+        }
+        for (const key of pageKeys) {
             const ref = versions.get(key), id = ref?.memory_id ?? key;
             const row = ref
                 ? db.prepare(`SELECT v.*,v.recorded_at verified_at,s.scope,s.project_id,s.revision current_revision,
@@ -833,7 +1051,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
             // or budget cannot remain direct.
             const delivered=excerpts.map(e=>e.text).join('\n');
             const finalSupport=supportReq&&!expansion&&c?.answer
-                ?supportAssessment(supportReq,delivered,new Set(terms(delivered)),{exact:c.exact,coverage:c.coverage,
+                ?supportAssessment(supportReq,delivered,undefined,{exact:c.exact,coverage:c.coverage,
                     cosine:c.cosine??0,threshold:config.evidence_threshold,referenceBackground,
                     subjectCoverage:c.answer.support?.subject_coverage??c.answer.coverage})
                 :c?.answer?.support;
@@ -890,7 +1108,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
             if (expansion)
                 Object.assign(item, { written_by: row.written_by, content_hash: row.content_hash, embedding_profile_id: row.profile_id, derived_from: body.derived_from, author_client: body.author_client, author_session: body.author_session, import_key: body.import_key, relevance: c ? { rrf: c.rrf, cosine: c.cosine, identifier_matches: c.exact } : undefined });
             result.items.push(item);
-            if (!fits()) {
+            if (!fits(256, item)) {
                 if (result.items.length > 1) {
                     result.items.pop();
                     result.warnings = prevWarnings.includes('RESPONSE_BUDGET') ? prevWarnings : [...prevWarnings, 'RESPONSE_BUDGET'];
@@ -1008,22 +1226,21 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
         result.empty_reason = result.items.length ? null : blocked ? 'item_exceeds_budget' :
             prunedVersions.length?'version_pruned':'no_relevant_evidence';
         d.elapsed_ms = Number((performance.now() - start).toFixed(3));
-        d.content_estimated_tokens = estimateTokens(Buffer.byteLength(JSON.stringify(result)));
+        const contentBytes = Buffer.byteLength(JSON.stringify(result));
+        d.content_estimated_tokens = estimateTokens(contentBytes);
         if (debug) {
             if(graphState)Object.assign(d,{graph_rows_examined:graphExamined,graph_candidates_admitted:graphAccepted,graph_work_budget:GRAPH_PAGE_WORK});
             result.diagnostics = d;
-            for (let i = 0; i < 4; i++) {
-                d.response_bytes = Buffer.byteLength(JSON.stringify(result));
-                d.estimated_tokens = estimateTokens(d.response_bytes);
-            }
-        }
-        if (Buffer.byteLength(JSON.stringify(result)) > options.max_bytes)
+            if (measureDiagnosticsBytes(result, d) > options.max_bytes)
+                throw new MemoryError('PAGE_BUDGET_TOO_SMALL');
+        } else if (contentBytes > options.max_bytes) {
             throw new MemoryError('PAGE_BUDGET_TOO_SMALL');
+        }
         profileTrace?.add('serialization',performance.now()-serializationStarted);
         const packed=ctx.packPage?.(db,config,input,result,{...options,effectiveAt,readAt,taskIds:overlay?.ids});
         if (state && !request.cursor && (result.has_more || result.feedback_receipt)) {
             // Stage and serialize the entire page before reserving the shared writer.
-            const saving=performance.now(), initial=state.initialPage(q);
+            const saving=performance.now(), initial=state.initialPage(q, Boolean(result.has_more));
             if(authority(config,db)!==auth)throw new MemoryError('CURSOR_SCOPE_CHANGED');
             durable=openState();
             lockState(durable);
@@ -1040,7 +1257,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
         ctx.checkpoint?.('recall:committed');
         if(profileTrace&&debug){profileTrace.add('total',performance.now()-start);Object.assign(d,{stages_ms:profileTrace.times,state_lock:durable?.timing??{wait_ms:0,held_ms:0,transactions:0},memory:process.memoryUsage()});
             if(Buffer.byteLength(JSON.stringify(result))>options.max_bytes){delete (d as any).stages_ms;delete (d as any).state_lock;delete (d as any).memory;}
-            for(let i=0;i<4;i++){d.response_bytes=Buffer.byteLength(JSON.stringify(result));d.estimated_tokens=estimateTokens(d.response_bytes);}
+            measureDiagnosticsBytes(result,d);
         }
         traceResponse=result;return packed??result;
     }
@@ -1063,7 +1280,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
         if(profileTrace&&traceResponse?.diagnostics){
             profileTrace.add('state_close',performance.now()-closed);profileTrace.times.total=performance.now()-start;
             if(Buffer.byteLength(JSON.stringify(traceResponse))>traceBudget){delete (d as any).stages_ms;delete (d as any).state_lock;delete (d as any).memory;}
-            for(let i=0;i<4;i++){d.response_bytes=Buffer.byteLength(JSON.stringify(traceResponse));d.estimated_tokens=estimateTokens(d.response_bytes);}
+            measureDiagnosticsBytes(traceResponse,d);
         }
     }
 }

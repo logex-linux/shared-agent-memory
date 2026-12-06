@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {setup,record,publish} from './helpers.mjs';
+import {setup,record,publish,mcpEnv} from './helpers.mjs';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {randomUUID} from 'node:crypto';import {writeFile} from 'node:fs/promises';import {resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -52,7 +52,7 @@ test('a compact ordinary page can use its actual byte budget without reserving a
 });
 test('an explicitly selected writer exposes propose/commit without administrator or forget capabilities',async()=>{
  const {service:s,config,project,root}=await setup();s.close();const path=root+'/writer.json';await writeFile(path,JSON.stringify({...config,connection_id:'test:explicit-writer',operations:['recall','propose','commit']}));
- const c=new Client({name:'explicit-writer-test',version:'1'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:{SHARED_MEMORY_CONFIG:path},stderr:'pipe'}));
+ const c=new Client({name:'explicit-writer-test',version:'1'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:mcpEnv(path),stderr:'pipe'}));
  const call=async(name,args)=>{const r=await c.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
  try{
   assert.deepEqual((await c.listTools()).tools.map(t=>t.name).sort(),['memory_admission_preview','memory_browse','memory_commit','memory_explain','memory_inspect','memory_propose','memory_recall','memory_renew_proposal','memory_resolve_project','memory_task_override']);
@@ -63,7 +63,7 @@ test('an explicitly selected writer exposes propose/commit without administrator
 });
 test('writer guidance includes a callable global example and bounded schema-error recovery',async()=>{
  const {service:s,config,root}=await setup();s.close();const path=root+'/writer-guidance.json';await writeFile(path,JSON.stringify({...config,operations:['recall','propose','commit']}));
- const c=new Client({name:'writer-guidance-test',version:'1'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:{SHARED_MEMORY_CONFIG:path},stderr:'pipe'}));
+ const c=new Client({name:'writer-guidance-test',version:'1'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:mcpEnv(path),stderr:'pipe'}));
  try{
   const tools=(await c.listTools()).tools,propose=tools.find(t=>t.name==='memory_propose'),resolveProject=tools.find(t=>t.name==='memory_resolve_project');
   const example=propose.description.match(/Minimal global write \(replace every example value with real data\):\s*```json\n([\s\S]+?)\n```/);assert.ok(example,'memory_propose must expose a copyable minimal global write');

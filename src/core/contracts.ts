@@ -209,6 +209,7 @@ export interface Encoder {
   profile(): Promise<{id:string; manifest:unknown}>;
   query(text:string): Promise<Float32Array>;
   chunks(title:string,content:string): Promise<Chunk[]>;
+  close?(): void;
 }
 export function applicability(valid: z.infer<typeof validSchema>, context: RecallInput['context']): 'current'|'requires_check'|'excluded' {
   if (valid.expires_at && Date.parse(valid.expires_at) <= Date.now()) return 'excluded';

@@ -1,6 +1,6 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {randomUUID}from'node:crypto';import{writeFile}from'node:fs/promises';import{resolve}from'node:path';
 import{Client}from'@modelcontextprotocol/sdk/client/index.js';import{StdioClientTransport}from'@modelcontextprotocol/sdk/client/stdio.js';
-import{referenceEvidence,evidenceWindow,focusTerms}from'../dist/retrieval/evidence.js';import{setup,record,publish}from'./helpers.mjs';import{vector}from'./adaptive-helpers.mjs';
+import{referenceEvidence,evidenceWindow,focusTerms}from'../dist/retrieval/evidence.js';import{setup,record,publish,mcpEnv}from'./helpers.mjs';import{vector}from'./adaptive-helpers.mjs';
 const v=new Float32Array(512);v[0]=1;const encoder={profile:async()=>({id:'context-test',manifest:{synthetic:true}}),query:async()=>v,chunks:async(_,text)=>[{text,start:0,end:text.length,tokens:text.length,vector:v}]};
 test('focused reference evidence distinguishes dates, code symbols, mixed project names and absolute path suffixes',()=>{
  assert.equal(referenceEvidence('2026 20261027 2026-10-27')('记录于2026年。').count,0);
@@ -71,7 +71,7 @@ test('an unmatched symbol does not remove a semantically relevant local subject 
 });
 test('MCP reports the actual query/cursor constraint without changing the error code',async()=>{
  const {service:s,config,root}=await setup();s.close();const path=root+'/reader.json';await writeFile(path,JSON.stringify({...config,operations:['recall']}));
- const c=new Client({name:'cursor-guidance',version:'1'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:{SHARED_MEMORY_CONFIG:path},stderr:'pipe'}));
+ const c=new Client({name:'cursor-guidance',version:'1'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:mcpEnv(path),stderr:'pipe'}));
  try{const r=await c.callTool({name:'memory_recall',arguments:{query:'topic',cursor:'am4:invalid:1'}});assert.ok(r.isError);const error=JSON.parse(r.content[0].text).error;assert.equal(error.code,'INVALID_INPUT');assert.ok(error.fields.some(f=>f.message==='exactly one of query, ids or cursor required'));}finally{await c.close();}
 });
 test('auto treats a concrete path as focused unless synthesis is requested; provenance paths alone are background',async()=>{

@@ -7,7 +7,7 @@ import {spawnSync} from 'node:child_process';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {MemoryService,readConfig} from '../dist/core/service.js';
-import { forget,setup,record,publish,MODEL,dropTemporalProjection} from './helpers.mjs';
+import { forget,setup,record,publish,MODEL,dropTemporalProjection,mcpEnv} from './helpers.mjs';
 const run=(script,args)=>spawnSync(process.execPath,[resolve(script),...args],{encoding:'utf8'});
 
 test('P0 identifier boost retains paraphrases; exact_only is explicit',async()=>{
@@ -83,7 +83,7 @@ test('P1 migration keeps legacy records unverified and marks unknown writer hone
 
 test('readonly MCP exposes views and rejects durable write tools',async()=>{
  const {service:s,config,root}=await setup();s.close();const path=join(root,'reader.json');await writeFile(path,JSON.stringify({...config,operations:['recall'],connection_id:'reader:wire'}));
- const c=new Client({name:'self-declared-admin',version:'test'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:{SHARED_MEMORY_CONFIG:path},stderr:'pipe'}));
+ const c=new Client({name:'self-declared-admin',version:'test'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:mcpEnv(path),stderr:'pipe'}));
  try{assert.deepEqual((await c.listTools()).tools.map(t=>t.name),['memory_recall','memory_resolve_project','memory_admission_preview','memory_browse','memory_inspect','memory_explain','memory_task_override']);assert.match(c.getInstructions(),/reader:wire/);const denied=await c.callTool({name:'memory_forget',arguments:{request_id:randomUUID(),memory_id:randomUUID(),expected_revision:1}});assert.equal(denied.isError,true);}finally{await c.close();}
 });
 

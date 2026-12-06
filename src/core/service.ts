@@ -8,7 +8,7 @@ import { QueryState, authority } from '../retrieval/state.js';
 import { retrieve } from '../retrieval/recall.js';
 import { startTaskOverride,taskExclusions } from '../retrieval/task-override.js';
 import { packEvidence } from '../retrieval/context-pack.js';
-import { BgeEncoder } from '../embedding/bge.js';
+import { createEncoder } from '../embedding/bge.js';
 import { ftsQuery, terms, identifiers } from '../retrieval/lexical.js';
 import { recordHash } from '../memory/versions.js';
 import { parseArchive, VERSION_ARCHIVE, LEGACY_VERSION_ARCHIVE } from '../memory/archive.js';
@@ -88,10 +88,10 @@ export class MemoryService {
       this.storage.close();
       throw error;
     }
-    this.encoder=encoder??new BgeEncoder(this.config);
+    this.encoder=encoder??createEncoder(this.config);
   }
   get db(){return this.storage.db;}
-  close(){QueryState.dispose(this.db);this.storage.close();}
+  close(){this.encoder.close?.();QueryState.dispose(this.db);this.storage.close();}
   private permission(operation:Config['operations'][number]) {
     if(!this.config.operations.includes(operation)) throw new MemoryError('OPERATION_DENIED','OPERATION_DENIED',{
       required_operation:operation,
@@ -501,7 +501,7 @@ export class MemoryService {
     if(input.exclude_ids)input.exclude_ids=[...new Set(input.exclude_ids.map(id=>id.toLowerCase()))].sort();
     if(route.global&&(input.project_id||input.include_global===false)||
       route.project_id&&(input.project_id&&input.project_id!==route.project_id||input.include_global===true))
-      throw new MemoryError('CATALOG_SCOPE_MISMATCH');
+      throw new MemoryError('CATALOG_SCOPE_MISMATCH','CATALOG_SCOPE_MISMATCH',{hint:'sam://global/... forbids project_id and include_global=false; sam://projects/<UUID>/... forbids a different project_id and include_global=true.'});
     this.validateViewScope(route.global?{include_global:true}:route.project_id?{project_id:route.project_id}:input);
     return this.snapshot(()=>browseCatalog(this.db,this.config,this.storage.generation(),input,route));
   }
@@ -577,7 +577,7 @@ export class MemoryService {
       const retry=this.event(input.request_id,'propose',fingerprint); if(retry)return retry;
       const admissionExpires=input.admission_id?this.validateAdmission(input.admission_id,admissionDigest(input,supplied)):undefined;
       if(this.config.require_work_directory && record.scope==='project'&&!input.target_id&&!input.work_directory&&
-        !this.config.operations.includes('manage'))throw new MemoryError('WORK_DIRECTORY_REQUIRED');
+        !this.config.operations.includes('manage'))throw new MemoryError('WORK_DIRECTORY_REQUIRED','WORK_DIRECTORY_REQUIRED',{hint:'Project writes require work_directory from memory_resolve_project; for unregistered directories use scope=global and project_id=null when global writes are allowed.'});
       this.checkWorkDirectory(record,input.work_directory);
       const previous=this.prepareRevision(input,supplied,plan);
       if(record.verification.status==='verified'){
@@ -827,7 +827,7 @@ export class MemoryService {
   private recallPage(raw:unknown,mode:'hybrid'|'lexical'|'vector',packPage?:typeof packEvidence) {
     this.permission('recall');const input=recallSchema.parse(raw);
     if(input.exclude_ids)input.exclude_ids=[...new Set(input.exclude_ids.map(id=>id.toLowerCase()))].sort();
-    if(input.exact_only && (!input.query || identifiers(input.query).length===0))throw new MemoryError('EXACT_IDENTIFIER_REQUIRED');
+    if(input.exact_only && (!input.query || identifiers(input.query).length===0))throw new MemoryError('EXACT_IDENTIFIER_REQUIRED','EXACT_IDENTIFIER_REQUIRED',{hint:'exact_only requires a literal identifier (path, code symbol, version, or 4+ digit number). Omit exact_only for natural-language queries.'});
     this.validateViewScope(input);
     return retrieve({db:this.db,config:this.config,encoder:this.encoder,generation:()=>this.storage.generation(),checkpoint:this.checkpoint,packPage},input,mode);
   }

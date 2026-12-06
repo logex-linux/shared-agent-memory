@@ -32,11 +32,12 @@ function referencePattern(id:string,pathSuffix=false) {
     const right='(?=$|[^\\p{L}\\p{N}_./@-]'+(/\p{Script=Han}$/u.test(value)?'':'|\\p{Script=Han}')+'|\\.(?=\\s|$))';
     return new RegExp(left+value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+right,'iu');
 }
-function identifierAt(text:string,id:string) {
-    const m=referencePattern(id).exec(text);
+function matchPatternAt(text:string,re:RegExp) {
+    const m=re.exec(text);
     return m?m.index+m[1].length:-1;
 }
 const namedReferences=(query:string)=>[...new Set([...identifiers(query),...(query.match(/[\p{L}\p{N}]+(?:[_-][\p{L}\p{N}]+)+|\b[A-Z]{2,}\d*\b|\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+\b/gu)??[]).map(x=>x.toLowerCase())])];
+const isAscii = (s: string) => /^[\x00-\x7f]+$/.test(s);
 // References constrain what a hit can support, not what the semantic channel may find.
 // Calendar dates are context; numeric error codes and named code/path references remain evidence.
 export function referenceEvidence(query:string) {
@@ -45,12 +46,22 @@ export function referenceEvidence(query:string) {
     const referenceTerms=new Set(refs.flatMap(terms)),subject=focusTerms(query).filter(t=>!referenceTerms.has(t));
     const patterns=refs.map(id=>{
         if(/^\d+\.\d+(?:\.0)+$/.test(id)) {
-            const line=id.replace(/(?:\.0)+$/,'').replace(/\./g,'\\.');
-            return new RegExp(`(^|[^\\p{L}\\p{N}_./@-]|\\p{Script=Han})v?${line}(?:\\.0)*(?=$|[^\\p{L}\\p{N}_./@-]|\\p{Script=Han}|\\.(?=\\s|$))`,'iu');
+            const rawLine=id.replace(/(?:\.0)+$/,'');
+            const line=rawLine.replace(/\./g,'\\.');
+            return {
+                re:new RegExp(`(^|[^\\p{L}\\p{N}_./@-]|\\p{Script=Han})v?${line}(?:\\.0)*(?=$|[^\\p{L}\\p{N}_./@-]|\\p{Script=Han}|\\.(?=\\s|$))`,'iu'),
+                needle:rawLine.toLowerCase()
+            };
         }
-        return referencePattern(id,true);
+        return {
+            re:referencePattern(id,true),
+            needle:isAscii(id)?id.replace(/^\//,'').toLowerCase():undefined
+        };
     });
-    return (text:string,words=new Set(terms(text)))=>({count:refs.length,coverage:refs.length?patterns.filter(re=>re.test(text)).length/refs.length:1,subjectCount:subject.length,subjectCoverage:subject.length?subject.filter(t=>words.has(t)).length/subject.length:0});
+    return (text:string,words=new Set(terms(text)))=>{
+        const lower=refs.length?text.toLowerCase():'';
+        return {count:refs.length,coverage:refs.length?patterns.filter(p=>(p.needle===undefined||lower.includes(p.needle))&&p.re.test(text)).length/refs.length:1,subjectCount:subject.length,subjectCoverage:subject.length?subject.filter(t=>words.has(t)).length/subject.length:0};
+    };
 }
 export type SupportLevel = 'direct'|'partial'|'missing';
 export type SupportEntity = { anyOf: string[]; kind: 'path'|'code'|'name'|'term'|'number' };
@@ -169,27 +180,45 @@ export function supportRequirements(query:string):SupportRequirement {
     return {entities:required.slice(0,8),relations:relationRules.filter(rule=>rule.test.test(query)),
         qualifiers:[...qualifiers.values()],answer:answerKind(query),subject};
 }
-const mentions=(text:string,value:string)=>{
-    // Han phrases are commonly embedded without spaces. Identifier-style
-    // boundaries would reject "北仓" inside "青禾冷链北仓"; a literal phrase
-    // check is the intended qualifier test.
-    if(/\p{Script=Han}/u.test(value))return text.toLowerCase().includes(value);
-    try {return referencePattern(value,/[\\/]/.test(value)).test(text);}
-    catch {return text.toLowerCase().includes(value);}
+type CompiledMatcher = { han: true; value: string } | { han: false; re?: RegExp; needle?: string; value: string };
+type CompiledSupport = {
+    entities: { kind: SupportEntity['kind']; matchers: CompiledMatcher[] }[];
+    qualifiers: { kind: SupportQualifier['kind']; matchers: CompiledMatcher[] }[];
 };
-export function supportAssessment(requirements:SupportRequirement,text:string,words:Set<string>,signal:SupportSignal):SupportAssessment {
-    const entitiesRequired=requirements.entities.length;
-    const covered=requirements.entities.filter(entity=>entity.anyOf.some(value=>mentions(text,value)));
+const compiledSupportCache = new WeakMap<SupportRequirement, CompiledSupport>();
+const compileValue = (value: string): CompiledMatcher => {
+    if (/\p{Script=Han}/u.test(value)) return { han: true, value };
+    const needle = isAscii(value) ? (/[\\/]/.test(value) ? value.replace(/^\//, '') : value).toLowerCase() : undefined;
+    try { return { han: false, re: referencePattern(value, /[\\/]/.test(value)), needle, value }; }
+    catch { return { han: false, needle, value }; }
+};
+function compiledRequirements(requirements: SupportRequirement): CompiledSupport {
+    let cached = compiledSupportCache.get(requirements);
+    if (!cached) {
+        cached = {
+            entities: requirements.entities.map(entity => ({ kind: entity.kind, matchers: entity.anyOf.map(compileValue) })),
+            qualifiers: requirements.qualifiers.map(qualifier => ({ kind: qualifier.kind, matchers: qualifier.anyOf.map(compileValue) }))
+        };
+        compiledSupportCache.set(requirements, cached);
+    }
+    return cached;
+}
+const matchAny = (text: string, lower: string, matchers: CompiledMatcher[]) =>
+    matchers.some(m => m.han ? lower.includes(m.value) : (m.re ? ((m.needle === undefined || lower.includes(m.needle)) && m.re.test(text)) : lower.includes(m.value)));
+export function supportAssessment(requirements:SupportRequirement,text:string,_words:Set<string>|undefined,signal:SupportSignal):SupportAssessment {
+    const compiled=compiledRequirements(requirements),lower=text.toLowerCase();
+    const entitiesRequired=compiled.entities.length;
+    const covered=compiled.entities.filter(entity=>matchAny(text,lower,entity.matchers));
     const entitiesCovered=covered.length;
     const relationCovered=!requirements.relations.length||requirements.relations.some(rule=>rule.test.test(text));
-    const qualifiersRequired=requirements.qualifiers.length;
-    const qualifiersCovered=requirements.qualifiers.filter(qualifier=>qualifier.anyOf.some(value=>mentions(text,value))).length;
+    const qualifiersRequired=compiled.qualifiers.length;
+    const qualifiersCovered=compiled.qualifiers.filter(qualifier=>matchAny(text,lower,qualifier.matchers)).length;
     const qualifiersOk=qualifiersCovered===qualifiersRequired;
     const answerCovered=answerSatisfied(requirements.answer,text);
     const basis:string[]=[];
     const lexical=signal.coverage>=.6, semantic=signal.cosine>=signal.threshold, identifier=signal.exact>0;
     const strongSubject=signal.subjectCoverage>=.6;
-    const missingKinds=requirements.entities.filter(entity=>!covered.includes(entity)).map(entity=>entity.kind);
+    const missingKinds=compiled.entities.filter(entity=>!covered.includes(entity)).map(entity=>entity.kind);
     // A missing code symbol does not erase a locally supported subject. Missing
     // product names, vendors or paths do, unless the subject itself is fully covered.
     const entitiesOk=entitiesCovered===entitiesRequired
@@ -248,10 +277,11 @@ export function pageSupportAssessment(
     const itemState = (item: any) => item.answer_relevance?.state ?? stateById?.get(item.id) ?? 'unknown';
     const itemTags = (item: any): string[] => item.tags ?? tagsById?.get(item.id) ?? [];
     const itemText = (item: any) => [item.title, item.content].filter(Boolean).join('\n');
+    const compiled = compiledRequirements(requirements);
     const multiEntityEligible = (item: any) => {
-        if (requirements.entities.length < 3) return false;
-        const text = itemText(item);
-        return requirements.entities.some(entity => entity.anyOf.some(value => mentions(text, value)));
+        if (compiled.entities.length < 3) return false;
+        const text = itemText(item), lower = text.toLowerCase();
+        return compiled.entities.some(entity => matchAny(text, lower, entity.matchers));
     };
     const rawImportTag = new Set(['codex-memory', 'historical-source', 'raw_memories']);
     const eligible = items.filter(item =>
@@ -286,13 +316,13 @@ export function pageSupportAssessment(
         );
 
     const evaluateGroup = (subset: any[]) => {
-        const combinedText = subset.map(itemText).join('\n');
+        const combinedText = subset.map(itemText).join('\n'), lower = combinedText.toLowerCase();
         const words = new Set(terms(combinedText));
-        const entitiesRequired = requirements.entities.length;
-        const entitiesCovered = requirements.entities.filter(entity => entity.anyOf.some(value => mentions(combinedText, value))).length;
+        const entitiesRequired = compiled.entities.length;
+        const entitiesCovered = compiled.entities.filter(entity => matchAny(combinedText, lower, entity.matchers)).length;
         const relationCovered = !requirements.relations.length || requirements.relations.every(rule => rule.test.test(combinedText));
-        const qualifiersRequired = requirements.qualifiers.length;
-        const qualifiersCovered = requirements.qualifiers.filter(qualifier => qualifier.anyOf.some(value => mentions(combinedText, value))).length;
+        const qualifiersRequired = compiled.qualifiers.length;
+        const qualifiersCovered = compiled.qualifiers.filter(qualifier => matchAny(combinedText, lower, qualifier.matchers)).length;
         const answerCovered = answerSatisfied(requirements.answer, combinedText);
         const subjectCoverage = requirements.subject.length
             ? requirements.subject.filter(t => words.has(t)).length / requirements.subject.length
@@ -317,11 +347,11 @@ export function pageSupportAssessment(
         let answerCovered = requirements.answer === 'unknown' || requirements.answer === 'choice';
         const selected: any[] = [];
         const itemMetrics = group.map(item => {
-            const text = itemText(item);
+            const text = itemText(item), lower = text.toLowerCase();
             const words = new Set(terms(text));
-            const entHits = requirements.entities.flatMap((entity, idx) => entity.anyOf.some(value => mentions(text, value)) ? [idx] : []);
+            const entHits = compiled.entities.flatMap((entity, idx) => matchAny(text, lower, entity.matchers) ? [idx] : []);
             const relHits = requirements.relations.flatMap((rule, idx) => rule.test.test(text) ? [idx] : []);
-            const qualHits = requirements.qualifiers.flatMap((qualifier, idx) => qualifier.anyOf.some(value => mentions(text, value)) ? [idx] : []);
+            const qualHits = compiled.qualifiers.flatMap((qualifier, idx) => matchAny(text, lower, qualifier.matchers) ? [idx] : []);
             const subjHits = requirements.subject.filter(t => words.has(t));
             const ansHit = !answerCovered && answerSatisfied(requirements.answer, text);
             return { item, entHits, relHits, qualHits, subjHits, ansHit };
@@ -369,17 +399,21 @@ export function pageSupportAssessment(
 // Offsets are JS UTF-16 offsets, the same units used by the chunker.
 export function evidenceWindow(text: string, query: string, budget = 200) {
     const ids = namedReferences(query), qt = focusTerms(query), lower = text.toLowerCase();
+    // ASCII substring needle pre-filter omits only rare Unicode case-folding equivalents such as Latin long s.
+    const idPatterns = ids.map(id => ({ id, re: referencePattern(id), needle: isAscii(id) ? id.toLowerCase() : undefined }));
     const units: { start:number; end:number; score:number; match:number|null }[] = [];
     const re = /[^。！？.!?\n]+(?:[。！？.!?]+|\n|$)|[\n。！？.!?]+/g;
     for (const m of text.matchAll(re)) {
-        const start=m.index!, end=start+m[0].length, words=new Set(terms(m[0]));
-        const exact=ids.filter(id=>identifierAt(m[0],id)>=0);
+        const start=m.index!, end=start+m[0].length, words=new Set(terms(m[0])), unitLower=lower.slice(start,end);
+        const exact=idPatterns.filter(p=>(p.needle===undefined||unitLower.includes(p.needle))&&matchPatternAt(m[0],p.re)>=0).map(p=>p.id);
         const matches=qt.filter(t=>words.has(t));
         const positions=[...exact,...matches].map(t=>lower.indexOf(t,start)).filter(p=>p>=start&&p<end);
         units.push({start,end,score:exact.length*8+matches.length,match:positions.length?Math.min(...positions):null});
     }
     // Literal matching across sentence punctuation (e.g. path dots / function names).
-    for (const id of ids) { const at=identifierAt(text,id); if(at>=0) {
+    for (const { re: idRe, needle } of idPatterns) {
+        if (needle !== undefined && !lower.includes(needle)) continue;
+        const at=matchPatternAt(text,idRe); if(at>=0) {
         const start=Math.max(0,text.lastIndexOf('\n',at)+1), next=text.indexOf('\n',at), end=next<0?text.length:next+1;
         units.push({start,end,score:8+qt.filter(t=>text.slice(start,end).toLowerCase().includes(t)).length,match:at});
     } }

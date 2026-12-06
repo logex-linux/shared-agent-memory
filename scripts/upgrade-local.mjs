@@ -6,10 +6,10 @@ import {DatabaseSync,backup} from 'node:sqlite';
 import {artifactHash,makeInstallation,readInstallation} from '../dist/storage/installation.js';
 import {SCHEMA_VERSION} from '../dist/storage/database.js';
 
-function findLiveMcpProcesses(runtimeDir) {
+function findLiveRuntimeProcesses(runtimeDir, relPath) {
   if (process.platform === 'win32') return [];
   try {
-    const target = join(runtimeDir, 'dist/mcp/server.js');
+    const target = join(runtimeDir, relPath);
     const out = execFileSync('ps', ['-eo', 'pid=,lstart=,args='], { encoding: 'utf8' });
     const hits = [];
     for (const line of out.split('\n')) {
@@ -75,12 +75,13 @@ try {
   const candidate=await makeInstallation({...installed,runtime,version,commit,schema:SCHEMA_VERSION});
   await writeFile(join(output,'installed.json'),JSON.stringify(installed,null,2)+'\n',{mode:0o600});
   await writeFile(join(output,'candidate.json'),JSON.stringify(candidate,null,2)+'\n',{mode:0o600});
-  const live_mcp_processes=findLiveMcpProcesses(installed.runtime);
-  const restart_warning=live_mcp_processes.length
-    ? 'Restart or reload running MCP clients so live server.js processes pick up the upgraded dist and schemas.'
+  const live_mcp_processes=findLiveRuntimeProcesses(installed.runtime, 'dist/mcp/server.js');
+  const live_embed_daemons=findLiveRuntimeProcesses(installed.runtime, 'dist/embedding/daemon.js');
+  const restart_warning=live_mcp_processes.length || live_embed_daemons.length
+    ? 'Restart or reload running MCP clients (and stop idle embedding daemons) so live processes pick up the upgraded dist and schemas.'
     : undefined;
-  if(restart_warning)console.error(`WARNING: ${restart_warning} (${live_mcp_processes.length} live process(es))`);
-  console.log(JSON.stringify({output,database,runtime,commit,version,schema:SCHEMA_VERSION,live_mcp_processes,...(restart_warning&&{restart_warning})}));
+  if(restart_warning)console.error(`WARNING: ${restart_warning} (${live_mcp_processes.length} MCP server(s), ${live_embed_daemons.length} embed daemon(s))`);
+  console.log(JSON.stringify({output,database,runtime,commit,version,schema:SCHEMA_VERSION,live_mcp_processes,live_embed_daemons,...(restart_warning&&{restart_warning})}));
 } catch(error) {
   await rm(output,{recursive:true,force:true});
   throw error;

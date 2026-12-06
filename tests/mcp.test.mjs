@@ -6,10 +6,10 @@ import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { setup,record,publish } from './helpers.mjs';
+import { setup,record,publish,mcpEnv } from './helpers.mjs';
 test('official SDK STDIO: schemas, instructions, cross-process updates, restart, forget (not C01)',async()=>{
   const {service:s,root,config,project}=await setup();s.close();const path=root+'/config.json';await writeFile(path,JSON.stringify(config));
-  async function connect(name){const client=new Client({name,version:'test'});await client.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:{SHARED_MEMORY_CONFIG:path},stderr:'pipe'}));return client;}
+  async function connect(name){const client=new Client({name,version:'test'});await client.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:mcpEnv(path),stderr:'pipe'}));return client;}
   let a=await connect('sdk-a'),b=await connect('sdk-b');
   async function call(client,name,args){const result=await client.callTool({name,arguments:args});assert.ok(!result.isError,JSON.stringify(result));return JSON.parse(result.content[0].text);}
   try{
@@ -39,7 +39,7 @@ test('official SDK STDIO: schemas, instructions, cross-process updates, restart,
 
 test('official SDK exposes adaptive pagination and compact sourced evidence without granting write operations',async()=>{
  const {fake,seed}=await import('./adaptive-helpers.mjs');const {service:s,root,config,project}=await setup();s.encoder=fake;const gold=seed(s,[project],61);s.close();const path=root+'/adaptive-reader.json';await writeFile(path,JSON.stringify({...config,operations:['recall']}));
- const c=new Client({name:'adaptive-reader',version:'test'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:{SHARED_MEMORY_CONFIG:path},stderr:'pipe'}));
+ const c=new Client({name:'adaptive-reader',version:'test'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:mcpEnv(path),stderr:'pipe'}));
  try{
   const tool=(await c.listTools()).tools[0];assert.equal(tool.name,'memory_recall');assert.ok(tool.inputSchema.properties.cursor);assert.deepEqual(tool.inputSchema.properties.mode.enum,['auto','focused','broad']);assert.ok(!tool.inputSchema.properties.limit.maximum||tool.inputSchema.properties.limit.maximum>1000);
   let request={query:'设计偏好',mode:'broad',view:'evidence',limit:9};const ids=[];do{const result=await c.callTool({name:'memory_recall',arguments:request});assert.ok(!result.isError,JSON.stringify(result));const r=JSON.parse(result.content[0].text);assert.equal(r.diagnostics,undefined);assert.ok(r.items.length<=9);assert.ok(r.items.every(i=>i.content.length<=200&&i.sources.length&&i.verification.status==='unverified'));ids.push(...r.items.map(i=>i.id));if(!r.has_more)break;request={cursor:r.next_cursor};}while(true);
@@ -51,7 +51,7 @@ test('independent writer identities share revisions but cannot reuse each other\
  const {service:s,root,config,project}=await setup();
  const saved=[];try{for(let i=0;i<4;i++)saved.push(await publish(s,record(project,{title:'共享授权经验 '+i,content:'稳定代码签名后重新授予屏幕录制权限，保留排错证据。步骤 '+i})));}finally{s.close();}
  const paths={};for(const identity of ['a','b']){paths[identity]=root+'/'+identity+'.json';await writeFile(paths[identity],JSON.stringify({...config,connection_id:'test:writer:'+identity,operations:['recall','propose','commit']}));}
- async function connect(identity){const c=new Client({name:'writer-'+identity,version:'test'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:{SHARED_MEMORY_CONFIG:paths[identity]},stderr:'pipe'}));return c;}
+ async function connect(identity){const c=new Client({name:'writer-'+identity,version:'test'});await c.connect(new StdioClientTransport({command:process.execPath,args:[resolve('dist/mcp/server.js')],env:mcpEnv(paths[identity]),stderr:'pipe'}));return c;}
  async function call(c,name,input){const r=await c.callTool({name,arguments:input});assert.ok(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);}
  async function denied(c,input,code){const r=await c.callTool({name:'memory_recall',arguments:input});assert.ok(r.isError);assert.equal(JSON.parse(r.content[0].text).error.code,code);}
  let a=await connect('a');const b=await connect('b');

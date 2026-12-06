@@ -50,9 +50,22 @@ import 默认只预览。提交时选择 `--mode new` 导入新的外部记录�
 
 文件级恢复用 `restore-backup` 生成隔离副本。使用 SQLite 一致性备份，独立保存最新撤销和维护清单。通过核验后按安装清单切换运行库。 [恢复步骤](upgrade-v1/lifecycle.md#installation-archives-and-recovery)
 
+## 本地嵌入守护进程
+
+非 Windows 环境下，多个 MCP / CLI 客户端默认通过本机 Unix Domain Socket 共享同一个无状态本地嵌入守护进程（`dist/embedding/daemon.js`），避免每个进程重复常驻 BGE ONNX 模型；若目录或套接字检查失败，客户端透明回退到进程内 `BgeEncoder`。
+
+- 默认套接字目录：Linux 优先 `$XDG_RUNTIME_DIR/sam-e`（需满足 `SUN_LEN < 100`），macOS 与过长路径使用 `/tmp/sam-e-<uid>`（权限必须为本用户 `0700`、非符号链接）。
+- 常用环境变量：
+  - `SHARED_MEMORY_EMBED_DAEMON=0`：禁用共享守护进程，强制进程内编码。
+  - `SHARED_MEMORY_EMBED_SOCK_DIR`：自定义套接字目录（测试/沙箱隔离）。
+  - `SHARED_MEMORY_EMBED_IDLE_MS`：空闲退出毫秒数（默认 `1800000`，即 30 分钟）。
+  - `SHARED_MEMORY_EMBED_THREADS`：覆盖守护进程推理线程数（`1..8`；未设置时沿用 `config.threads`）。
+  - `SHARED_MEMORY_EMBED_TIMEOUT_MS`：单次 RPC 超时毫秒数（默认 query/profile 20s、chunks 60s）。
+  - `SHARED_MEMORY_EMBED_QUERY_CACHE=0`：关闭查询向量内存 LRU 缓存（基准测量冷编码耗时使用）。
+
 ## 停用
 
-从客户端配置移除新增的服务器条目或扩展参数，关闭相应 STDIO 子进程。保留数据目录即可在以后重新连接。安装器没有修改客户端原生记忆。
+从客户端配置移除新增的服务器条目或扩展参数，关闭相应 STDIO 子进程。若需立即释放常驻本地嵌入内存，可在停用后终止后台 `dist/embedding/daemon.js`（默认空闲 30 分钟也会自动退出）。保留数据目录即可在以后重新连接。安装器没有修改客户端原生记忆。
 
 程序和依赖可重新构建；数据库、模型、撤销清单和配置属于用户数据。删除代码不会自动撤回聊天上下文、非托管导出或系统快照。
 
@@ -69,7 +82,7 @@ Schema4→5 的备份、迁移、完整性检查与回滚步骤见[按需检索�
 
 ## 0.4.0 查询状态
 
-canonical仍为Schema5，无新迁移。首次查询会创建database真实路径旁的 `.retrieval.db`、WAL和SHM，仅保存短期查询进度与轻量候选，不保存正文。备份可忽略它；停掉全部实例后才可删除或VACUUM。默认30分钟滑动TTL，后续查询清理到期状态。游标过期或generation变化时重新检索，不强行续取。回滚到0.3无需回滚canonical数据，详见[升级与回滚](adaptive-retrieval.md#升级备份与回滚)。
+canonical仍为Schema5，无新迁移。首次查询会创建database真实路径旁的 `.retrieval.db`、WAL和SHM，仅保存短期查询进度与轻量候选，不保存正文。备份可忽略它；停掉全部实例后才可删除或VACUUM。新建 `.retrieval.db` 默认启用 `auto_vacuum=INCREMENTAL`，过期清理与 `purgeBefore()` 时触发增量回收；存量早期建立的 `.retrieval.db` 若 `auto_vacuum=0`，可在停掉全部读写实例后删除 `.retrieval.db*` 或执行 `PRAGMA auto_vacuum=INCREMENTAL; VACUUM;` 启用。默认30分钟滑动TTL，后续查询清理到期状态。游标过期或generation变化时重新检索，不强行续取。回滚到0.3无需回滚canonical数据，详见[升级与回滚](adaptive-retrieval.md#升级备份与回滚)。
 
 ## 测试与评测产物
 

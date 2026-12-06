@@ -90,3 +90,10 @@ export function forget(service,input) {
   input.plan_hash??=service.forgetPreview({memory_id,expected_revision}).plan_hash;
   return service.forget(input);
 }
+export function mcpEnv(configPath) {
+  const env = { SHARED_MEMORY_CONFIG: configPath };
+  for (const key of ['SHARED_MEMORY_EMBED_SOCK_DIR', 'SHARED_MEMORY_EMBED_IDLE_MS', 'SHARED_MEMORY_EMBED_DAEMON']) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}

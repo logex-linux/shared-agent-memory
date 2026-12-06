@@ -12,11 +12,11 @@ export function decisionIntent(input: RecallInput) {
 
 export const TEMPORAL_EXCEPTION = "lifecycle<>'current' OR valid_from_jd IS NOT NULL OR valid_to_jd IS NOT NULL";
 
-export function temporalPredicate(db:DatabaseSync, input: RecallInput, effectiveAt: string) {
+export function temporalPredicate(db:DatabaseSync, input: RecallInput, effectiveAt: string, hasTemporalException?: boolean) {
   const clauses:string[]=[];
   const params:SQLInputValue[]=[];
-  const needsTime=input.as_of || !input.include_history && Boolean(
-    db.prepare(`SELECT 1 FROM memory_search WHERE ${TEMPORAL_EXCEPTION} LIMIT 1`).get());
+  const needsTime=Boolean(input.as_of) || (!input.include_history && (hasTemporalException ?? Boolean(
+    db.prepare(`SELECT 1 FROM memory_search WHERE ${TEMPORAL_EXCEPTION} LIMIT 1`).get())));
   if (!input.include_history && needsTime)
     clauses.push(input.as_of ? "s.lifecycle IN ('current','historical')" : "s.lifecycle='current'");
   if (needsTime) {

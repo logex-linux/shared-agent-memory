@@ -20,21 +20,29 @@ const LEASE_TABLES = `
       payload TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(kind,id,authority));
     CREATE INDEX IF NOT EXISTS frontier_lease_expiry ON frontier_leases(expires);`;
 type LeaseKind='admission'|'task';
+const dbRealpaths = new WeakMap<DatabaseSync, { raw: string; resolved: string }>();
+function cachedRealpath(db: DatabaseSync, p: string) {
+    const hit = dbRealpaths.get(db);
+    if (hit && hit.raw === p) return hit.resolved;
+    const resolved = realpathSync(p);
+    dbRealpaths.set(db, { raw: p, resolved });
+    return resolved;
+}
 export function authority(config: Config, db: DatabaseSync) {
-    return hash({ ranking: RANKING_VERSION, support: SUPPORT_VERSION, database: realpathSync(config.database), connection: config.connection_id, projects: [...config.allowed_projects].sort(), all: config.all_projects, global: config.allow_global, operations: [...config.operations].sort(), semantic: config.semantic_threshold, evidence: config.evidence_threshold, model: config.model_dir, dtype: config.dtype,
+    return hash({ ranking: RANKING_VERSION, support: SUPPORT_VERSION, database: cachedRealpath(db, config.database), connection: config.connection_id, projects: [...config.allowed_projects].sort(), all: config.all_projects, global: config.allow_global, operations: [...config.operations].sort(), semantic: config.semantic_threshold, evidence: config.evidence_threshold, model: config.model_dir, dtype: config.dtype,
         ...(config.operations.includes('feedback')&&{feedback_policy:config.feedback_policy}),registry: db.prepare('SELECT id FROM projects ORDER BY id').all() });
 }
 // Disposable query state: IDs, scores, offsets and facet keys only; never memory bodies.
 // A separate WAL writer serializes page creation without locking canonical memory writes.
 export class QueryState {
     private static instances=new WeakMap<DatabaseSync,QueryState>();private pooled=false;
-    static open(main:DatabaseSync,config:Config){let state=this.instances.get(main);if(!state){state=new QueryState(config,realpathSync(config.database)+'.retrieval.db');state.pooled=true;this.instances.set(main,state);}state.constructorConfig=config;state.timing={wait_ms:0,held_ms:0,transactions:0};return state;}
+    static open(main:DatabaseSync,config:Config){let state=this.instances.get(main);if(!state){state=new QueryState(config,cachedRealpath(main, config.database)+'.retrieval.db');state.pooled=true;this.instances.set(main,state);}state.constructorConfig=config;state.timing={wait_ms:0,held_ms:0,transactions:0};return state;}
     static workspace(config:Config){return new QueryState(config,':memory:');}
     static dispose(main:DatabaseSync){const state=this.instances.get(main);if(state){state.db.close();this.instances.delete(main);}}
     cleanupIfExpired(){const now=Date.now();if(!this.db.prepare('SELECT 1 FROM queries WHERE expires<? UNION ALL SELECT 1 FROM frontier_leases WHERE expires<? LIMIT 1').get(now,now))return false;this.begin();try{this.cleanup();this.commit();return true;}catch(e){this.rollback();throw e;}}
 
     db: DatabaseSync;
-    timing={wait_ms:0,held_ms:0,transactions:0};private heldAt=0;
+    timing={wait_ms:0,held_ms:0,transactions:0};private heldAt=0;private autoVacuum=0;
     constructorConfig: Config;
     private constructor(config: Config, public readonly path: string) {
         this.constructorConfig=config;
@@ -50,8 +58,12 @@ export class QueryState {
     private initializeFile() {
         const {path,constructorConfig:config}=this;
         chmodSync(path, 0o600);
-        const initialize=()=>this.db.exec('PRAGMA busy_timeout=5000;PRAGMA journal_mode=WAL;PRAGMA secure_delete=ON;PRAGMA wal_autocheckpoint=256;PRAGMA journal_size_limit=1048576;'+QUERY_TABLES+LEASE_TABLES);
+        const initialize=()=>{
+            const isNew=Number((this.db.prepare('PRAGMA page_count').get() as any).page_count)===0;
+            this.db.exec((isNew?'PRAGMA auto_vacuum=INCREMENTAL;':'')+'PRAGMA busy_timeout=5000;PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;PRAGMA temp_store=MEMORY;PRAGMA secure_delete=ON;PRAGMA wal_autocheckpoint=256;PRAGMA journal_size_limit=1048576;'+QUERY_TABLES+LEASE_TABLES);
+        };
         const deadline=Date.now()+5000;for(;;){try{initialize();break;}catch(e:any){if(!/busy|locked/i.test(e.message)||Date.now()>=deadline)throw e;Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}}
+        this.autoVacuum=Number((this.db.prepare('PRAGMA auto_vacuum').get() as any).auto_vacuum);
         // Additive migration of disposable state.
         const initialized=this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='cache_meta'").get();
         if(!initialized) {
@@ -105,6 +117,8 @@ export class QueryState {
             deleted+=Number(r.changes);
         }
         this.db.exec('DELETE FROM cache_usage WHERE bytes=0');
+        if(this.autoVacuum===2 && (deleted>0 || Number((this.db.prepare('PRAGMA freelist_count').get() as any).freelist_count)>0))
+            this.db.exec('PRAGMA incremental_vacuum(64)');
         const update=this.db.prepare('INSERT OR REPLACE INTO cache_meta VALUES(?,?)');
         update.run('cleanup_at',now);update.run('cleanup_rows',deleted);update.run('cleanup_us',Math.round((performance.now()-started)*1000));
         return {deleted_rows:deleted,elapsed_ms:performance.now()-started};
@@ -124,7 +138,8 @@ export class QueryState {
     diskBytes() {return ['', '-wal', '-shm'].reduce((n,suffix)=>{try{return n+statSync(this.path+suffix).size;}catch{return n;}},0);}
     inspect() {
         const now=Date.now(),counts=this.db.prepare('SELECT sum(expires>=?) active,sum(expires<?) expired FROM queries').get(now,now) as any;
-        return {active_queries:counts.active??0,expired_queries:counts.expired??0,disk_bytes:this.diskBytes(),logical_bytes:(this.db.prepare('SELECT coalesce(sum(bytes),0) n FROM cache_usage').get() as any).n,candidates:(this.db.prepare('SELECT count(*) n FROM candidates').get() as any).n,frontier_leases:this.db.prepare('SELECT kind,count(*) count,sum(expires>=?) active FROM frontier_leases GROUP BY kind').all(now),limits:{logical:this.constructorConfig.cache_max_bytes,query:this.constructorConfig.cache_query_max_bytes,allocated_database:this.constructorConfig.cache_disk_max_bytes},stats:Object.fromEntries((this.db.prepare('SELECT key,value FROM cache_meta').all() as any[]).map(r=>[r.key,r.value]))};
+        const freelist_pages=Number((this.db.prepare('PRAGMA freelist_count').get() as any).freelist_count);
+        return {active_queries:counts.active??0,expired_queries:counts.expired??0,disk_bytes:this.diskBytes(),logical_bytes:(this.db.prepare('SELECT coalesce(sum(bytes),0) n FROM cache_usage').get() as any).n,candidates:(this.db.prepare('SELECT count(*) n FROM candidates').get() as any).n,auto_vacuum:this.autoVacuum,freelist_pages,frontier_leases:this.db.prepare('SELECT kind,count(*) count,sum(expires>=?) active FROM frontier_leases GROUP BY kind').all(now),limits:{logical:this.constructorConfig.cache_max_bytes,query:this.constructorConfig.cache_query_max_bytes,allocated_database:this.constructorConfig.cache_disk_max_bytes},stats:Object.fromEntries((this.db.prepare('SELECT key,value FROM cache_meta').all() as any[]).map(r=>[r.key,r.value]))};
     }
     checkpoint() {return this.db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get();}
     lease(kind:LeaseKind,id:string,authority:string) {
@@ -168,11 +183,11 @@ export class QueryState {
         this.db.prepare('INSERT INTO queries VALUES(?,?,?,?,?,?,?,?,?,?)').run(id, values.authority, values.generation, values.input, values.vector, values.profile, values.retrieval_mode, values.resolved, values.progress, values.expires);
         return id;
     }
-    initialPage(q:string) {
+    initialPage(q:string, includeState=true) {
         return {
             query: this.db.prepare('SELECT * FROM queries WHERE id=?').get(q)!,
-            candidates: JSON.stringify(this.db.prepare('SELECT id,data,base,admitted,emitted,project,topic,period,source FROM candidates WHERE q=?').all(q)),
-            seen: JSON.stringify(this.db.prepare('SELECT channel,id FROM seen WHERE q=?').all(q)),
+            candidates: includeState ? JSON.stringify(this.db.prepare('SELECT id,data,base,admitted,emitted,project,topic,period,source FROM candidates WHERE q=?').all(q)) : null,
+            seen: includeState ? JSON.stringify(this.db.prepare('SELECT channel,id FROM seen WHERE q=?').all(q)) : null,
             page: this.db.prepare('SELECT * FROM pages WHERE q=? AND n=0').get(q)
         };
     }
@@ -181,11 +196,11 @@ export class QueryState {
             throw new MemoryError('CURSOR_STALE');
         this.db.prepare('INSERT INTO queries VALUES(?,?,?,?,?,?,?,?,?,?)').run(
             query.id,query.authority,query.generation,query.input,query.vector,query.profile,query.retrieval_mode,query.resolved,query.progress,query.expires);
-        this.db.prepare(`INSERT INTO candidates SELECT ?,json_extract(value,'$.id'),json_extract(value,'$.data'),
+        if(candidates!==null)this.db.prepare(`INSERT INTO candidates SELECT ?,json_extract(value,'$.id'),json_extract(value,'$.data'),
             json_extract(value,'$.base'),json_extract(value,'$.admitted'),json_extract(value,'$.emitted'),
             json_extract(value,'$.project'),json_extract(value,'$.topic'),json_extract(value,'$.period'),json_extract(value,'$.source')
             FROM json_each(?)`).run(query.id,candidates);
-        this.db.prepare("INSERT INTO seen SELECT ?,json_extract(value,'$.channel'),json_extract(value,'$.id') FROM json_each(?)").run(query.id,seen);
+        if(seen!==null)this.db.prepare("INSERT INTO seen SELECT ?,json_extract(value,'$.channel'),json_extract(value,'$.id') FROM json_each(?)").run(query.id,seen);
         if(page)this.db.prepare('INSERT INTO pages VALUES(?,?,?,?,?)').run(page.q,page.n,page.ids,page.options,page.plan);
     }
     purgeBefore(generation:number) {
@@ -198,6 +213,7 @@ export class QueryState {
             this.db.exec('DELETE FROM cache_usage WHERE bytes=0');
             this.db.prepare(`INSERT INTO cache_meta VALUES('erased_before_generation',?)
                 ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)`).run(generation);
+            if(this.autoVacuum===2)this.db.exec('PRAGMA incremental_vacuum(256)');
             this.commit();
         } catch(error) {this.rollback();throw error;}
         const result=this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()!;
