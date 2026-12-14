@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { MemoryError, verificationSchema, hash, type Config, type Encoder, type RecallInput } from '../core/contracts.js';
-import { identifiers, ftsQuery, terms } from './lexical.js';
+import { hasTerm, identifiers, ftsQuery, terms } from './lexical.js';
 import { answerIntent, factState, focusTerms, evidenceWindow, pageSupportAssessment, referenceEvidence, supportAssessment, supportRequirements,
     type FactState, type SupportAssessment, type SupportRequirement } from './evidence.js';
 import { prepared } from '../storage/statements.js';
@@ -425,6 +425,8 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
             ...(local[ch].size > 0 ? [JSON.stringify([...local[ch]])] : []),
         ];
         const analysisMetadata=new Map<string,any>(),topicCounts=new Map<string,number>(),dirty=new Set<string>();
+        // Precomputed once per query; candidate hydration is a hot path.
+        const queryLower=(input.query??'').toLowerCase();
         let eligibleTopicKey: string | undefined;
         const hydrateCandidates = (ids: string[]) => {
             const missing = [...new Set(ids)].filter(id => !candidates.has(id));
@@ -444,7 +446,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                 dirty.add(id);
                 const tags: string[] = parse(r.tags ?? '[]');
                 const topic = tags.at(-1);
-                candidates.set(id, { id, head: 0, rrf: 0, exact: 0, coverage: 0, reasons: [], hits: [], project: r.project_id ?? 'global', topic: hash(tags.at(-1) ?? r.kind), period: (r.date ?? 'unknown').slice(0, 7), source: hash((r.source ?? '').replace(/\/[^/]*$/, '')), family: tags.length ? hash(tags[0]) : '', matchedTags: tags.filter(t => t.length >= 2 && input.query!.toLowerCase().includes(t.toLowerCase())), tagMatch: false, kind: r.kind, requiresCheck: Boolean(r.branch && !input.context.branch || r.commit_ref && !input.context.commit || r.environment && !input.context.environment), base: 0, admitted: false });
+                candidates.set(id, { id, head: 0, rrf: 0, exact: 0, coverage: 0, reasons: [], hits: [], project: r.project_id ?? 'global', topic: hash(tags.at(-1) ?? r.kind), period: (r.date ?? 'unknown').slice(0, 7), source: hash((r.source ?? '').replace(/\/[^/]*$/, '')), family: tags.length ? hash(tags[0]) : '', matchedTags: tags.filter(t => t.length >= 2 && queryLower.includes(t.toLowerCase())), tagMatch: false, kind: r.kind, requiresCheck: Boolean(r.branch && !input.context.branch || r.commit_ref && !input.context.commit || r.environment && !input.context.environment), base: 0, admitted: false });
                 const sourceParts = String(r.source ?? '').toLowerCase().split(/[/.]/);
                 const sourceLabel = topic && sourceParts.includes(topic.toLowerCase());
                 if (resolved === 'focused' && sourceLabel && !topicCounts.has(topic)) {
@@ -550,11 +552,14 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                 if(termCache){if(termCache.size>=1024)termCache.delete(termCache.keys().next().value!);termCache.set(termKey,words);}
             }
             const qt=queryTerms;
-            const denominator=qt.reduce((n,t)=>n+(termWeights.get(t)??Math.log(2+Number((progress.vectorRank??0)+32))),0);
-            const coverage=denominator?qt.filter(t=>words.has(t)).reduce((n,t)=>n+(termWeights.get(t)??1),0)/denominator:0;
+            // Match Han compounds inside a single segmented word (never across word boundaries).
+            const termHit=(t:string)=>hasTerm(words,t);
+            const fallbackWeight=Math.log(2+Number((progress.vectorRank??0)+32));
+            const denominator=qt.reduce((n,t)=>n+(termWeights.get(t)??fallbackWeight),0);
+            const coverage=denominator?qt.filter(termHit).reduce((n,t)=>n+(termWeights.get(t)??fallbackWeight),0)/denominator:0;
             const state=declaredFactState(meta.decision_state??undefined)??factState(chunkBody,meta.basis,meta.status==='disputed');
             const alignment=queryDecisionIntent==='unknown'?0:state===queryDecisionIntent?1:state==='unknown'?0:state==='disputed'?-.35:-1;
-            const salientMatches=topSalientTerms.filter(t=>words.has(t)).length;
+            const salientMatches=topSalientTerms.filter(termHit).length;
             const refs=references!(text,words);
             // Preserve semantic paraphrases and accessible cross-project context. A partial
             // generic filename alone cannot support the rest of a specific reference query.
@@ -564,7 +569,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                 || !c.specificTopic&&refs.subjectCount>=3&&refs.subjectCoverage<.3&&salientMatches===0);
             const support=supportReq?supportAssessment(supportReq,text,words,{exact:c.exact,coverage,cosine:c.cosine??0,
                 threshold:config.evidence_threshold,referenceBackground,subjectCoverage:refs.subjectCoverage}):undefined;
-            c.answer={state,coverage,alignment,checked:signature,salient:salientMatches>0,subjectMatches:salientTerms.filter(t=>words.has(t)).length,referenceBackground,support};
+            c.answer={state,coverage,alignment,checked:signature,salient:salientMatches>0,subjectMatches:salientTerms.filter(termHit).length,referenceBackground,support};
             if(profileTrace){profileTrace.current=previousStage!;profileTrace.add('ranking',performance.now()-rankingStarted);}
         };
         const persisted=new Map<string,string>();
@@ -683,7 +688,7 @@ export async function retrieve(ctx: Context, request: RecallInput, channel: 'hyb
                         const qt = terms(input.query!), batch = new Set<string>();
                         for (const r of rows) {
                             dirty.add(r.memory_id);
-                            const c = candidate(r.memory_id), words = new Set(r.terms.split(' ')), coverage = qt.length ? qt.filter(t => words.has(t)).length / qt.length : 0;
+                            const c = candidate(r.memory_id), words = new Set<string>(r.terms.split(' ')), coverage = qt.length ? qt.filter(t => hasTerm(words, t)).length / qt.length : 0;
                             c.coverage = Math.max(c.coverage, coverage);
                             if (!batch.has(r.memory_id)) {
                                 batch.add(r.memory_id);

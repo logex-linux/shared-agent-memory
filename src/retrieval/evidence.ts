@@ -1,4 +1,4 @@
-import { identifiers, terms } from './lexical.js';
+import { hasTerm, identifiers, terms } from './lexical.js';
 // Query scaffolding is not subject evidence. Broad uses its existing lexical channel.
 const scaffolding = new Set(terms('上次 最终 采用 修复 复核 办法 之前 过去 为什么 修改 处理 当前 正式 环境 记录 方案 解决 当时 执行 实施 建议 提案 否决 实际 查找 查 找 怎样 应 当 已经 什么 哪些 能够 验证 结果 原因 什么办法 adopted implemented proposed rejected solution previously final fix review a an the and or but of to for from in on at by with as is are was were be been being have has had do does did this that these those it its i we you they their our my your which what how why when where who should would could can must may will not no if then than also into about through during before after including exactly explicitly said made current previous user'));
 export const focusTerms = (query: string) => terms(query).filter(t => !scaffolding.has(t));
@@ -60,7 +60,15 @@ export function referenceEvidence(query:string) {
     });
     return (text:string,words=new Set(terms(text)))=>{
         const lower=refs.length?text.toLowerCase():'';
-        return {count:refs.length,coverage:refs.length?patterns.filter(p=>(p.needle===undefined||lower.includes(p.needle))&&p.re.test(text)).length/refs.length:1,subjectCount:subject.length,subjectCoverage:subject.length?subject.filter(t=>words.has(t)).length/subject.length:0};
+        const coverage=refs.length?patterns.filter(p=>(p.needle===undefined||lower.includes(p.needle))&&p.re.test(text)).length/refs.length:1;
+        // Match Han compounds inside a single segmented word (never across word boundaries).
+        let subjectCoverage=0;
+        if(subject.length) {
+            let hits=0;
+            for(const t of subject) if(hasTerm(words,t)) hits++;
+            subjectCoverage=hits/subject.length;
+        }
+        return {count:refs.length,coverage,subjectCount:subject.length,subjectCoverage};
     };
 }
 export type SupportLevel = 'direct'|'partial'|'missing';
@@ -206,19 +214,28 @@ function compiledRequirements(requirements: SupportRequirement): CompiledSupport
 const matchAny = (text: string, lower: string, matchers: CompiledMatcher[]) =>
     matchers.some(m => m.han ? lower.includes(m.value) : (m.re ? ((m.needle === undefined || lower.includes(m.needle)) && m.re.test(text)) : lower.includes(m.value)));
 export function supportAssessment(requirements:SupportRequirement,text:string,_words:Set<string>|undefined,signal:SupportSignal):SupportAssessment {
-    const compiled=compiledRequirements(requirements),lower=text.toLowerCase();
+    const compiled=compiledRequirements(requirements);
+    // Single pass over compiled requirements; the lowercased copy is only
+    // materialized when an entity or qualifier actually needs it.
+    const needLower=compiled.entities.length>0||compiled.qualifiers.length>0;
+    const lower=needLower?text.toLowerCase():'';
     const entitiesRequired=compiled.entities.length;
-    const covered=compiled.entities.filter(entity=>matchAny(text,lower,entity.matchers));
-    const entitiesCovered=covered.length;
+    let entitiesCovered=0;
+    const missingKinds:SupportEntity['kind'][]=[];
+    for(const entity of compiled.entities) {
+        if(matchAny(text,lower,entity.matchers)) entitiesCovered++;
+        else missingKinds.push(entity.kind);
+    }
     const relationCovered=!requirements.relations.length||requirements.relations.some(rule=>rule.test.test(text));
     const qualifiersRequired=compiled.qualifiers.length;
-    const qualifiersCovered=compiled.qualifiers.filter(qualifier=>matchAny(text,lower,qualifier.matchers)).length;
+    let qualifiersCovered=0;
+    for(const qualifier of compiled.qualifiers)
+        if(matchAny(text,lower,qualifier.matchers)) qualifiersCovered++;
     const qualifiersOk=qualifiersCovered===qualifiersRequired;
     const answerCovered=answerSatisfied(requirements.answer,text);
     const basis:string[]=[];
     const lexical=signal.coverage>=.6, semantic=signal.cosine>=signal.threshold, identifier=signal.exact>0;
     const strongSubject=signal.subjectCoverage>=.6;
-    const missingKinds=compiled.entities.filter(entity=>!covered.includes(entity)).map(entity=>entity.kind);
     // A missing code symbol does not erase a locally supported subject. Missing
     // product names, vendors or paths do, unless the subject itself is fully covered.
     const entitiesOk=entitiesCovered===entitiesRequired

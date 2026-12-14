@@ -11,8 +11,9 @@ import { hash, MemoryError, type Chunk, type Config, type Encoder } from '../cor
 
 export const QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：';
 
-const QUERY_CACHE_MAX = 256;
-const CLIENT_QUERY_CACHE_MAX = 64;
+const QUERY_CACHE_MAX = 1024;
+const CLIENT_QUERY_CACHE_MAX = 256;
+const CHUNK_CACHE_MAX = 512;
 const MAX_LINE_CHARS = 4 * 1024 * 1024;
 const STALE_LOCK_MS = 4000;
 const DAEMON_COOLDOWN_MS = 30_000;
@@ -65,6 +66,7 @@ export class BgeEncoder implements Encoder {
   private ready?: Promise<any>;
   private profileReady?: Promise<{ id: string; manifest: unknown }>;
   private queryCache = new Map<string, Float32Array>();
+  private chunkCache = new Map<string, Float32Array>();
 
   constructor(private config: Pick<Config, 'model_dir' | 'dtype' | 'threads'>) {}
 
@@ -129,7 +131,9 @@ export class BgeEncoder implements Encoder {
     if (tokens > 512) throw new MemoryError('QUERY_TOO_LONG', 'Encoded input exceeds 512 tokens');
     const output = await extractor(text, { pooling: 'cls', normalize: true, truncation: false });
     const vector = Float32Array.from(output.data as Iterable<number>);
-    const norm = Math.hypot(...vector);
+    let normSq = 0;
+    for (let i = 0; i < vector.length; i++) normSq += vector[i] * vector[i];
+    const norm = Math.sqrt(normSq);
     if (vector.length !== 512 || !Number.isFinite(norm) || Math.abs(norm - 1) > 1e-4) throw new MemoryError('EMBEDDING_INVALID');
     return vector;
   }
@@ -173,7 +177,18 @@ export class BgeEncoder implements Encoder {
         if (end === start) throw new MemoryError('CONTENT_TOKEN_BUDGET');
       }
       const text = end === content.length ? tailText : content.slice(start, end);
-      chunks.push({ text, start, end, tokens, vector: await this.encode(prefix + text, tokens) });
+      const cacheChunk = queryCacheEnabled();
+      const chunkKey = cacheChunk ? hash(prefix + text) : '';
+      let vector: Float32Array | undefined;
+      if (cacheChunk) {
+        const cached = lruGet(this.chunkCache, chunkKey);
+        if (cached) vector = cached;
+      }
+      if (!vector) {
+        vector = await this.encode(prefix + text, tokens);
+        if (cacheChunk) lruSet(this.chunkCache, chunkKey, vector, CHUNK_CACHE_MAX);
+      }
+      chunks.push({ text, start, end, tokens, vector });
       if (end === content.length) break;
       let overlapStart = end;
       while (overlapStart > start + 1 && await this.count(content.slice(overlapStart - 1, end)) <= 32) {
